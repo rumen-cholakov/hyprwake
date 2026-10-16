@@ -272,6 +272,26 @@ is for `doctor` to report whether the compositor offers it.
   - per-machine monitor profiles;
   - adapters that know how to move state, such as pushing a git branch or
     reattaching a remote tmux session.
+- **A direct link with tailcat.** The candidate for the peer-link option is
+  [tailcat](https://github.com/tailscale/tailcat) (Tailscale, BSD-3-Clause).
+  It pipes data between two machines over Tailscale's data plane, with no
+  account and no tailnet. One side makes an address, the other connects to
+  it, and each can allowlist the other's public key. It is Go only, so
+  hyprwake would call its CLI as an optional helper. It complements the sync
+  folder and does not replace it. Conditions:
+  - it passes the same trust checks as an external provider's helper
+    (absolute path, owned by the user, not writable by others). It is a new
+    kind of helper, so the shared checks are reviewed on both sides;
+  - the key allowlist is required, never optional, because an address alone
+    lets anyone who has it connect;
+  - contexts are age-encrypted before they leave the machine (Phase 3), since
+    Tailscale's hosted relays keep metadata logs. A self-hosted relay
+    (`cmd/derper`) is an option;
+  - the sync folder stays the fallback where tailcat is blocked; some
+    networks block it after reports of malware abusing it.
+
+  Users who already have a tailnet can use a plain connection over it, with
+  peer identity from tailscaled's LocalAPI `whois`.
 - **Crash continuity.** After a compositor crash, restore within seconds
   from the watcher's last state, without a re-login. A `crash` restore
   reason triggers more aggressive matching of windows that survived.
@@ -333,7 +353,7 @@ is for `doctor` to report whether the compositor offers it.
 | Phase 3 | History storage: plain files with dedup, or an embedded store (SQLite)? |
 | Phase 4 | Which backend comes second (niri or sway); the name; the crate split; plugin vs upstream-only for Hyprland gaps |
 | Phase 5 | How deep to go into the Hyprland protocol implementation |
-| Phase 6 | Sync transport: bring-your-own folder, or a built-in peer link |
+| Phase 6 | Sync transport: bring-your-own folder, a tailcat peer link, or both |
 
 See [FEATURE_SUGGESTIONS.md](FEATURE_SUGGESTIONS.md) for the survey of
 related projects behind Phases 1–3.
