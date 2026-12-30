@@ -9,10 +9,26 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(from = "Reported")]
 pub struct WorkspaceRef {
     pub id: i32,
-    #[serde(default)]
     pub name: String,
+}
+
+/// A workspace as it is written down. Hyprland 0.57 gives no id to special
+/// and named ones, whose ids never meant anything.
+#[derive(Deserialize)]
+struct Reported {
+    id: Option<i32>,
+    #[serde(default)]
+    name: String,
+}
+
+impl From<Reported> for WorkspaceRef {
+    fn from(r: Reported) -> Self {
+        let id = r.id.or_else(|| r.name.parse().ok());
+        Self::new(id.unwrap_or(0), r.name)
+    }
 }
 
 impl WorkspaceRef {
@@ -98,6 +114,26 @@ mod tests {
             "", "0", "-2", "3 silent", "name:", "name:4", "x", "special:", "1\n2",
         ] {
             assert_eq!(WorkspaceRef::from_selector(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_workspace_without_an_id_is_known_by_its_name() {
+        // As `hyprctl -j clients` of 0.57.2 has them.
+        for (json, selector) in [
+            (
+                r#"{"address":"special:magic","type":"special","name":"special:magic"}"#,
+                "special:magic",
+            ),
+            (
+                r#"{"address":"mail","type":"normal","name":"mail"}"#,
+                "name:mail",
+            ),
+            (r#"{"name":"3"}"#, "3"),
+            (r#"{"id":3}"#, "3"),
+        ] {
+            let ws: WorkspaceRef = serde_json::from_str(json).unwrap();
+            assert_eq!(ws.selector(), selector);
         }
     }
 

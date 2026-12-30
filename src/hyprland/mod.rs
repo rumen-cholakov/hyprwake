@@ -18,6 +18,7 @@ use crate::config::Config;
 use crate::doctor::Check;
 use crate::layout::Tiling;
 use crate::lua::{lua_long_str, lua_str};
+use crate::workspace::WorkspaceRef;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -28,10 +29,8 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HyprWorkspace {
-    pub id: i32,
-    pub name: String,
-    #[serde(default)]
-    pub monitor: String,
+    #[serde(flatten)]
+    pub workspace: WorkspaceRef,
     /// The layout it is tiled with, which can be another than
     /// `general:layout`. Empty before Hyprland 0.54.
     #[serde(default, rename = "tiledLayout")]
@@ -243,6 +242,13 @@ fn split_batch(reply: &str, count: usize) -> Option<Vec<&str>> {
     (parts.len() == count).then_some(parts)
 }
 
+/// What a script's error says. Hyprland puts the script itself before it.
+fn message(error: &str) -> String {
+    let said = error.rfind("\"]:").map_or(error, |at| &error[at + 3..]);
+    let line = said.lines().next().unwrap_or_default();
+    line.chars().take(300).collect()
+}
+
 pub struct Hyprland;
 
 impl Hyprland {
@@ -273,7 +279,7 @@ impl Wire for Hyprland {
         let reply = String::from_utf8_lossy(&reply).trim().to_string();
         match reply.strip_prefix("error: ") {
             None if reply == "ok" => Ok(()),
-            why => Err(CompositorError::Failed(why.unwrap_or(&reply).into())),
+            why => Err(CompositorError::Failed(message(why.unwrap_or(&reply)))),
         }
     }
 
@@ -375,7 +381,6 @@ impl Compositor for Hyprland {
 #[cfg(any(test, feature = "testing"))]
 pub mod mock {
     use super::*;
-    use crate::workspace::WorkspaceRef;
     use std::cell::RefCell;
 
     /// Records dispatches and replays scripted `windows` responses, one
@@ -510,7 +515,6 @@ pub mod mock {
 mod tests {
     use super::mock::MockHyprland;
     use super::*;
-    use crate::workspace::WorkspaceRef;
 
     fn client(class: &str, ws: i32) -> Window {
         Window {
@@ -593,6 +597,13 @@ mod tests {
         });
         assert_eq!(ask(&path, "j/clients").unwrap().len(), 200_000);
         assert_eq!(server.join().unwrap(), "j/clients");
+    }
+
+    #[test]
+    fn a_failed_script_is_not_repeated_in_its_error() {
+        let long = "[string \"local OPTIONS = {\nlots\nof lines\"]:45: a window has closed\nmore";
+        assert_eq!(message(long), "45: a window has closed");
+        assert_eq!(message("a window has closed"), "a window has closed");
     }
 
     #[test]

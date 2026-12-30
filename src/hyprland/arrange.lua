@@ -43,13 +43,28 @@ end
 
 local function message(text) ask(hl.dsp.layout(text)) end
 
--- Dwindle: the next window tiled splits another's box along an axis.
-local function split(beside, new_first, across, ratio)
-  if beside then focus(beside) end
+-- Dwindle: the next window tiled splits another's box along an axis. With
+-- the focus on that other window, the direction is simply said. Without, it
+-- comes from the shape of the box and a factor, which 0.57 keeps between 0.1
+-- and 3: enough for all but very long boxes, which have to be done with the
+-- focus.
+local LOW, HIGH = 0.11, 2.99
+
+local function split(beside, new_first, across, ratio, oldest)
+  if beside then
+    focus(beside)
+    message("preselect " .. (across and (new_first and "l" or "r") or (new_first and "u" or "d")))
+  else
+    local box = get(oldest).size
+    local shape = box.x / box.y
+    if across and shape < LOW * 1.1 or not across and shape > HIGH * 0.95 then
+      error("a box too long to split the other way unfocused", 0)
+    end
+  end
   hl.config({ dwindle = {
     use_active_for_splits = beside ~= nil,
     force_split = new_first and 1 or 2,
-    split_width_multiplier = across and 0.001 or 1000.0,
+    split_width_multiplier = across and LOW or HIGH,
     default_split_ratio = ratio * 2,
     preserve_split = true, smart_split = false, split_bias = 0,
     permanent_direction_override = false,
@@ -57,7 +72,8 @@ local function split(beside, new_first, across, ratio)
 end
 
 local function selector(workspace)
-  if workspace.id > 0 then return tostring(workspace.id) end
+  -- 0.57 gives named and special ones no id.
+  if (workspace.id or 0) > 0 then return tostring(workspace.id) end
   if workspace.name:find("^special") then return workspace.name end
   return "name:" .. workspace.name
 end

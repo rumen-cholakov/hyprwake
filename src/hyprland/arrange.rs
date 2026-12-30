@@ -93,18 +93,15 @@ fn quiet(windows: &Arrangement<String>) -> Option<Vec<String>> {
 /// inward: each takes its side of what the innermost one has left.
 fn quiet_tree(tree: &Split<String>) -> Option<Vec<String>> {
     let mut steps = Vec::new();
+    // It has the first box there is, so it is the one that gets split.
+    let innermost = innermost(tree)?;
     let mut at = tree;
     while let Split::Pair { axis, ratio, a, b } = at {
-        let (new, new_first, rest) = match (&**a, &**b) {
-            (_, Split::Tile(new)) => (new, false, a),
-            (Split::Tile(new), _) => (new, true, b),
-            _ => return None,
-        };
-        steps.push(split(None, new_first, *axis, *ratio));
+        let (new, new_first, rest) = outside(a, b)?;
+        steps.push(split(Beside::Oldest(innermost), new_first, *axis, *ratio));
         steps.push(tile(new));
         at = rest;
     }
-    let innermost = at.first();
     let others: Vec<&String> = tree
         .tiles()
         .into_iter()
@@ -114,6 +111,27 @@ fn quiet_tree(tree: &Split<String>) -> Option<Vec<String>> {
     out.push(tile(innermost));
     out.extend(steps);
     Some(out)
+}
+
+/// Of two sides of a split, the one that is a single window, whether it is
+/// the first, and the other side.
+fn outside<'a>(
+    a: &'a Split<String>,
+    b: &'a Split<String>,
+) -> Option<(&'a String, bool, &'a Split<String>)> {
+    match (a, b) {
+        (_, Split::Tile(new)) => Some((new, false, a)),
+        (Split::Tile(new), _) => Some((new, true, b)),
+        _ => None,
+    }
+}
+
+/// The window left when every split has given up its single one.
+fn innermost(tree: &Split<String>) -> Option<&String> {
+    match tree {
+        Split::Tile(window) => Some(window),
+        Split::Pair { a, b, .. } => innermost(outside(a, b)?.2),
+    }
 }
 
 // ── by focusing the window to open beside ──
@@ -190,7 +208,7 @@ fn careful_tree(tree: &Split<String>, out: &mut Vec<String>) {
     let Split::Pair { axis, ratio, a, b } = tree else {
         return;
     };
-    out.push(split(Some(a.first()), false, *axis, *ratio));
+    out.push(split(Beside::Focused(a.first()), false, *axis, *ratio));
     out.push(tile(b.first()));
     careful_tree(a, out);
     careful_tree(b, out);
@@ -224,10 +242,21 @@ fn width(column: &Column<String>) -> String {
     )
 }
 
-fn split(beside: Option<&String>, new_first: bool, axis: Axis, ratio: f32) -> String {
+/// The window whose box the next one splits.
+enum Beside<'a> {
+    /// This one, by giving it the focus.
+    Focused(&'a String),
+    /// The one that has been there longest, which is this one.
+    Oldest(&'a String),
+}
+
+fn split(beside: Beside<'_>, new_first: bool, axis: Axis, ratio: f32) -> String {
+    let (focused, oldest) = match beside {
+        Beside::Focused(w) => (lua_str(w), "nil".to_string()),
+        Beside::Oldest(w) => ("nil".to_string(), lua_str(w)),
+    };
     format!(
-        "split({}, {new_first}, {}, {:.4})",
-        beside.map_or("nil".to_string(), |w| lua_str(w)),
+        "split({focused}, {new_first}, {}, {:.4}, {oldest})",
         axis == Axis::Horizontal,
         ratio.clamp(0.05, 0.95)
     )
@@ -287,11 +316,11 @@ mod tests {
                 "untile('b')",
                 "untile('d')",
                 "tile('c')",
-                "split(nil, true, true, 0.3000)",
+                "split(nil, true, true, 0.3000, 'c')",
                 "tile('a')",
-                "split(nil, true, false, 0.6000)",
+                "split(nil, true, false, 0.6000, 'c')",
                 "tile('b')",
-                "split(nil, false, true, 0.5000)",
+                "split(nil, false, true, 0.5000, 'c')",
                 "tile('d')",
             ]
         );
@@ -310,11 +339,11 @@ mod tests {
             careful(&tree)[3..],
             [
                 "tile('a')",
-                "split('a', false, true, 0.6000)",
+                "split('a', false, true, 0.6000, nil)",
                 "tile('b')",
-                "split('a', false, false, 0.3000)",
+                "split('a', false, false, 0.3000, nil)",
                 "tile('c')",
-                "split('b', false, false, 0.7000)",
+                "split('b', false, false, 0.7000, nil)",
                 "tile('d')",
             ]
         );

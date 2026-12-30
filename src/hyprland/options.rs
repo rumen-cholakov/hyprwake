@@ -2,7 +2,6 @@
 
 use super::{HyprWorkspace, Wire};
 use crate::layout::LayoutOptions;
-use crate::workspace::WorkspaceRef;
 
 /// What the running Hyprland is configured with, its defaults where a value
 /// cannot be read.
@@ -71,14 +70,7 @@ pub fn read(wire: &dyn Wire) -> LayoutOptions {
         .workspaces()
         .into_iter()
         .filter(|w| !w.tiled_layout.is_empty() && w.tiled_layout != out.layout)
-        .map(
-            |HyprWorkspace {
-                 id,
-                 name,
-                 tiled_layout,
-                 ..
-             }| { (WorkspaceRef::new(id, name).selector(), tiled_layout) },
-        )
+        .map(|w: HyprWorkspace| (w.workspace.selector(), w.tiled_layout))
         .collect();
     out
 }

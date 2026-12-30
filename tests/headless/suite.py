@@ -220,6 +220,28 @@ def quarters_behind_your_back():
 
 
 @case
+def a_stack_of_long_rows():
+    """Rows many times wider than high, split into more rows: past what
+    Hyprland does by itself."""
+    config("")
+    launch("a", 3)
+    do("hl.dsp.focus({ workspace = '3' })")
+    for n, cls in enumerate("bcde"):
+        focus("abcd"[n])
+        do("hl.dsp.layout('preselect d')")
+        launch(cls, 3)
+    launch("here", 1)
+    focus("here")
+    before = shape()
+    assert max(size[0] / size[1] for _, _, size, _, _ in before.values()) > 6, before
+    wake("save", "t")
+    close("a", "b", "c", "d", "e")
+    wake("restore", "t", "--missing-only")
+    same(before)
+    assert ask("activewindow")["class"] == "here", ask("activewindow")
+
+
+@case
 def a_workspace_in_view():
     config("")
     tree()
