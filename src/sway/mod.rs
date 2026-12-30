@@ -168,9 +168,15 @@ fn launch(action: &Action) -> Asked<()> {
             ipc::run(&format!("exec {}", argv.join(" ")))
         },
         |pid| {
-            rules(pid, workspace, float.as_ref(), *pinned, mark.as_deref())
-                .iter()
-                .try_for_each(|rule| ipc::run(rule))
+            rules(
+                pid,
+                workspace,
+                float.map(|f| f.geometry).as_ref(),
+                *pinned,
+                mark.as_deref(),
+            )
+            .iter()
+            .try_for_each(|rule| ipc::run(rule))
         },
     )
 }

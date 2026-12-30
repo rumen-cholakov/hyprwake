@@ -23,8 +23,20 @@
 - Sessions, history and the log can be read only by you, and a power cut
   during a write leaves the old file in place.
 
+- **Hyprland 0.57**: saving failed wherever a special or named workspace
+  existed, and no tiling could be put back.
+- **Floating windows on a second monitor** came back off the screen when their
+  workspace was not there yet. Their place is now counted from the corner of
+  their monitor, and checked once every workspace is where it belongs.
+- **A reboot right after login no longer loses the session.** The last save of
+  a login replaced what the one before had left, with the few windows that
+  were still open. What a restore put back is now also saved at once.
+
 ### New
 
+- **Sway.** Sessions are saved and restored under sway 1.12 as well, with
+  splits, tabs, floating windows, the scratchpad and workspaces on their
+  outputs. Everything else works the same.
 - **`restore --layout-only`** puts the windows already open back where they
   were and launches nothing.
 - **Workspaces are tiled in one step.** Windows are launched together and,

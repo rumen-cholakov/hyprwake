@@ -108,16 +108,19 @@ pub fn write_guarded(
             ));
             return Ok(SaveOutcome::RefusedEmpty { kept });
         }
-        // What an earlier login left is not collapsing now; it is set aside
-        // below instead of being guarded.
-        let same_login = previous.instance.is_none() || previous.instance == session.instance;
-        if same_login && opts.ending && captured < kept {
+        // Whichever login it is from: one that ends before its first save
+        // was over in seconds, and what the last one left is still the
+        // desktop to come back to.
+        if opts.ending && captured < kept {
             log(format!(
                 "save skipped: {captured} of {kept} windows left as the session ends; \
                  the snapshot that has them all stays"
             ));
             return Ok(SaveOutcome::RefusedDrop { kept, captured });
         }
+        // What an earlier login left is not collapsing now; it is set aside
+        // below instead of being guarded.
+        let same_login = previous.instance.is_none() || previous.instance == session.instance;
         // A desktop that lost most of its windows moments after it was whole
         // is being torn down, not rearranged. Saving then would replace a
         // good session with a half-empty one -- which is what a restore or a
@@ -492,6 +495,31 @@ mod tests {
             }
         );
         assert_eq!(end(7), SaveOutcome::Saved(7));
+    }
+
+    /// A reboot seconds after a restore: the session on disk is still the
+    /// last login's, and most windows are gone by the time of the last save.
+    #[test]
+    fn a_login_that_ends_before_its_first_save_leaves_the_last_ones() {
+        let dir = TempDir::new().unwrap();
+        guarded(in_login(aged("latest", 11, 90), "a"), dir.path());
+        let opts = SaveOptions {
+            ending: true,
+            ..Default::default()
+        };
+        let end = |n| {
+            let now = in_login(session("latest", n), "b");
+            save_with(now, dir.path(), &config(), &opts)
+        };
+        assert_eq!(
+            end(2),
+            SaveOutcome::RefusedDrop {
+                kept: 11,
+                captured: 2
+            }
+        );
+        assert_eq!(windows("latest", dir.path()), 11);
+        assert_eq!(end(11), SaveOutcome::Saved(11));
     }
 
     #[test]

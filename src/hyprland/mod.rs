@@ -13,7 +13,7 @@ mod checks;
 mod events;
 pub mod options;
 
-use crate::compositor::{Action, Compositor, CompositorError, Events, Output, Window};
+use crate::compositor::{Action, Compositor, CompositorError, Events, Float, Output, Window};
 use crate::config::Config;
 use crate::doctor::Check;
 use crate::layout::Tiling;
@@ -93,10 +93,17 @@ pub fn call(action: &Action) -> String {
                 "workspace = {}",
                 lua_str(&format!("{workspace} silent"))
             )];
-            if let Some(g) = float {
-                rules.push("float = true".to_string());
-                rules.push(format!("move = {{{}, {}}}", g.at[0], g.at[1]));
-                rules.push(format!("size = {{{}, {}}}", g.size[0], g.size[1]));
+            if let Some(Float {
+                geometry,
+                on_monitor: [x, y],
+            }) = float
+            {
+                // A rule counts from the monitor its workspace is on, and
+                // the window keeps its place on it when that changes.
+                let [w, h] = geometry.size;
+                rules.push(format!(
+                    "float = true, move = {{{x}, {y}}}, size = {{{w}, {h}}}"
+                ));
             }
             if *pinned {
                 rules.push("pin = true".to_string());

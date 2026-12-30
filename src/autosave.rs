@@ -40,7 +40,14 @@ pub struct Schedule {
     checked: Instant,
     /// The last time a monitor came or went.
     monitors: Option<Instant>,
+    /// A restore is running, and this is when to see whether it is done.
+    held: Option<Instant>,
 }
+
+/// How often to look whether a restore is done. What it put back is saved at
+/// once: if the session ends in the seconds after, that is the snapshot to
+/// have.
+const RESTORE_POLL: Duration = Duration::from_millis(500);
 
 /// How long monitors get to settle: a dock announces its own one at a time.
 const MONITORS_SETTLE: Duration = Duration::from_millis(1500);
@@ -65,6 +72,7 @@ impl Schedule {
             retry: None,
             checked: now,
             monitors: None,
+            held: None,
         }
     }
 
@@ -77,9 +85,9 @@ impl Schedule {
         self.monitors = Some(now);
     }
 
-    /// Look again shortly, without having learned anything.
-    pub fn postpone(&mut self, now: Instant) {
-        self.pending = Some(now);
+    /// Not now: a restore is running.
+    pub fn hold(&mut self, now: Instant) {
+        self.held = Some(now + RESTORE_POLL);
     }
 
     pub fn intact_until(&self) -> Option<DateTime<Utc>> {
@@ -91,6 +99,9 @@ impl Schedule {
         // workspaces of a detached monitor together.
         if let Some(last) = self.monitors {
             return Some(last + MONITORS_SETTLE);
+        }
+        if let Some(at) = self.held {
+            return Some(at);
         }
         if let Some(last) = self.pending {
             return Some(last + self.quiet);
@@ -111,7 +122,9 @@ impl Schedule {
             self.pending = Some(now);
             return Some(Due::Monitors);
         }
-        let settled = self.pending.take().is_some() || self.retry.is_some_and(|at| now >= at);
+        let held = self.held.take().is_some();
+        let settled =
+            self.pending.take().is_some() || held || self.retry.is_some_and(|at| now >= at);
         self.checked = now;
         Some(if settled { Due::Settled } else { Due::Recheck })
     }
@@ -194,12 +207,12 @@ pub fn watch(
 /// Save because something is due, and tell the schedule how it went.
 fn tick(due: Due, schedule: &mut Schedule, name: &str, sessions_dir: &Path, config: &Config) {
     // A desktop being put back is not one to record. The end of the restore
-    // is noticed here rather than announced, so look again shortly.
+    // is noticed here rather than announced, so keep looking.
     if crate::runlock::unsettled(&crate::logging::state_dir()) {
         if due == Due::Monitors {
             schedule.on_monitors(Instant::now());
         } else {
-            schedule.postpone(Instant::now());
+            schedule.hold(Instant::now());
         }
         return;
     }
@@ -446,6 +459,20 @@ mod tests {
         assert_eq!(s.due(t0 + MS(610)), Some(Due::Settled), "the retry");
         s.accepted();
         assert_eq!((s.next(), s.intact_until()), (None, None));
+    }
+
+    #[test]
+    fn what_a_restore_put_back_is_saved_as_soon_as_it_is_done() {
+        let t0 = Instant::now();
+        let mut s = Schedule::new(MS(3000), Duration::ZERO, t0);
+        s.on_event(t0, Utc::now());
+        assert_eq!(s.due(t0 + MS(3000)), Some(Due::Settled));
+        s.hold(t0 + MS(3000));
+        s.on_event(t0 + MS(3400), Utc::now());
+        assert_eq!(s.due(t0 + MS(3400)), None);
+        assert_eq!(s.due(t0 + MS(3500)), Some(Due::Settled));
+        s.accepted();
+        assert_eq!(s.next(), None);
     }
 
     #[test]

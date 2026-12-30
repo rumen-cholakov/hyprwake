@@ -16,7 +16,7 @@
 //! The order in which windows open does not matter: once all of a
 //! workspace's are there, it is tiled as it was in one step.
 
-use crate::compositor::{alike, Action, Arrangement, Geometry};
+use crate::compositor::{alike, Action, Arrangement, Float, Geometry, Output};
 use crate::compositor::{Compositor, CompositorError, Window};
 use crate::config::Config;
 use crate::layout;
@@ -327,6 +327,7 @@ struct Executor<'a> {
     /// Set once it is known whether someone is already using the desktop,
     /// in which case where they are looking is left alone.
     in_use: Option<bool>,
+    outputs: Vec<Output>,
 }
 
 impl<'a> Executor<'a> {
@@ -363,6 +364,7 @@ impl<'a> Executor<'a> {
             explained: false,
             began: Instant::now(),
             in_use: None,
+            outputs: Vec::new(),
         }
     }
 
@@ -379,9 +381,15 @@ impl<'a> Executor<'a> {
             })
             .collect();
         self.desktop.expect(&homes);
+        self.outputs = self.desktop.outputs().unwrap_or_default();
+        let moves = |s: &Step| matches!(s, Step::Sweep { .. } | Step::MoveWorkspace { .. });
+        let moved = self.plan.steps.iter().rposition(moves);
         for (n, step) in self.plan.steps.iter().enumerate() {
             if !self.done.contains(&n) {
                 self.step(step);
+            }
+            if Some(n) == moved {
+                self.straighten();
             }
         }
         self.report
@@ -499,6 +507,66 @@ impl<'a> Executor<'a> {
             &self.session.clients[client],
             self.plan.geometry.get(&client),
         )
+    }
+
+    /// The same on the monitor its window is on now. Its workspace may still
+    /// have to go to its own, and takes the window along as it is.
+    fn target_there(&self, client: usize, window: &Window) -> SessionClient {
+        let mut target = self.target(client);
+        let output = self.outputs.iter().find(|o| o.id == window.monitor);
+        if let (Some(output), Some(corner)) = (output, self.plan.corners.get(&client)) {
+            let [x, y] = from_corner(target.at, *corner);
+            target.at = [output.x + x, output.y + y];
+        }
+        target
+    }
+
+    /// Floating windows can have moved with their workspace, and programs
+    /// like to choose a size of their own once they are up.
+    fn straighten(&mut self) {
+        let floating: Vec<(usize, String)> = self
+            .paired
+            .iter()
+            .filter(|(c, _)| self.session.clients[**c].floating)
+            .map(|(c, address)| (*c, address.clone()))
+            .collect();
+        if floating.is_empty() {
+            return;
+        }
+        let windows = self.windows();
+        for (client, address) in floating {
+            let Some(window) = windows.iter().find(|w| w.address == address) else {
+                continue;
+            };
+            let target = self.target_there(client, window);
+            let off = |a: [i32; 2], b: [i32; 2]| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()) > 2;
+            let (moved, resized) = (off(window.at, target.at), off(window.size, target.size));
+            let middle = [0, 1].map(|i| target.at[i] + target.size[i] / 2);
+            let in_view = self.outputs.iter().any(|o| o.contains(middle));
+            if !(moved || resized) || !window.floating || window.fullscreen > 0 || !in_view {
+                continue;
+            }
+            let mut calls = Vec::new();
+            if resized {
+                calls.push(Action::Resize {
+                    window: address.clone(),
+                    size: target.size,
+                });
+            }
+            calls.push(Action::MoveTo {
+                window: address,
+                at: target.at,
+            });
+            for call in calls {
+                if let Err(e) = self.desktop.perform(&call) {
+                    self.note(format!("FAIL place {}: {e}", target.class));
+                }
+            }
+            self.note(format!(
+                "{} was at {:?}, {:?} and is back at {:?}, {:?}",
+                target.class, window.at, window.size, target.at, target.size
+            ));
+        }
     }
 
     // ── launching ──
@@ -930,6 +998,7 @@ impl<'a> Executor<'a> {
                 });
             }
         }
+        let saved = &self.target_there(index, window);
         if needs_placement(saved, window) {
             let calls = placement(saved, &window.address);
             self.place(&saved.class, &saved.workspace.selector(), calls);
@@ -1145,17 +1214,31 @@ pub fn launch_command(argv: &[String], use_uwsm: bool) -> String {
 }
 
 /// Launch a saved window's program with the rules that place it as it maps.
-pub fn launch(command: &str, workspace: &WorkspaceRef, client: &SessionClient) -> Action {
+///
+/// `corner` is that of the monitor its position is on.
+pub fn launch(
+    command: &str,
+    workspace: &WorkspaceRef,
+    client: &SessionClient,
+    corner: [i32; 2],
+) -> Action {
     Action::Launch {
         command: command.to_string(),
         workspace: workspace.selector(),
-        float: client.floating.then_some(Geometry {
-            at: client.at,
-            size: client.size,
+        float: client.floating.then_some(Float {
+            geometry: Geometry {
+                at: client.at,
+                size: client.size,
+            },
+            on_monitor: from_corner(client.at, corner),
         }),
         pinned: client.pinned,
         mark: None,
     }
+}
+
+fn from_corner(at: [i32; 2], corner: [i32; 2]) -> [i32; 2] {
+    [at[0] - corner[0], at[1] - corner[1]]
 }
 
 /// What moves an existing window to its saved state.
@@ -1212,7 +1295,7 @@ mod tests {
 
     // What Hyprland is sent, as text: these tests pin the calls themselves.
     fn exec_call(command: &str, ws: &WorkspaceRef, client: &SessionClient) -> String {
-        launch(command, ws, client).to_string()
+        launch(command, ws, client, [0, 0]).to_string()
     }
 
     fn fix_calls(client: &SessionClient, address: &str) -> Vec<String> {

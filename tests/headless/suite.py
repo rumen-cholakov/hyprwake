@@ -393,9 +393,12 @@ def two_monitors():
     second_monitor()
     launch("a", 1)
     launch("b", 7)
+    launch("f", 7, ", float = true, move = {300, 200}, size = {500, 300}")
     do("hl.dsp.workspace.move({ workspace = '7', monitor = 'SIDE' })")
     before = shape()
     assert before["a"][4] != before["b"][4], "the case needs them apart"
+    side = next(m for m in ask("monitors") if m["name"] == "SIDE")
+    assert before["f"][1] == (side["x"] + 300, side["y"] + 200), before["f"]
     wake("save", "t")
     close_all()
     wake("restore", "t")

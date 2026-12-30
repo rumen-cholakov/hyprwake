@@ -107,6 +107,23 @@ pub struct Output {
     pub reserved: [i32; 4],
 }
 
+impl Output {
+    /// Width and height as laid out: turned and scaled.
+    pub fn extent(&self) -> [i32; 2] {
+        let size = [self.width, self.height].map(|n| (n as f32 / self.scale.max(0.1)) as i32);
+        if self.transform % 2 == 1 {
+            [size[1], size[0]]
+        } else {
+            size
+        }
+    }
+
+    pub fn contains(&self, at: [i32; 2]) -> bool {
+        let [w, h] = self.extent();
+        (self.x..self.x + w).contains(&at[0]) && (self.y..self.y + h).contains(&at[1])
+    }
+}
+
 fn default_scale() -> f32 {
     1.0
 }
@@ -116,6 +133,15 @@ fn default_scale() -> f32 {
 pub struct Geometry {
     pub at: [i32; 2],
     pub size: [i32; 2],
+}
+
+/// Where a floating window goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Float {
+    pub geometry: Geometry,
+    /// The same position from the corner of its monitor, which is what counts
+    /// while its workspace is still on another one.
+    pub on_monitor: [i32; 2],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,7 +476,7 @@ pub enum Action {
     Launch {
         command: String,
         workspace: String,
-        float: Option<Geometry>,
+        float: Option<Float>,
         pinned: bool,
         /// A mark for the window to carry, so that it is known when it comes.
         mark: Option<String>,

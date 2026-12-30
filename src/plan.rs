@@ -136,6 +136,10 @@ pub struct RestorePlan {
     /// Floating windows carried to a different monitor: the position and
     /// size to restore them at instead of the saved ones.
     pub geometry: BTreeMap<usize, Geometry>,
+    /// The corner of the monitor that a floating window's position, saved or
+    /// carried, was counted from.
+    #[serde(skip)]
+    pub corners: BTreeMap<usize, [i32; 2]>,
     /// Programs this restore launches: windows plus browser profiles.
     pub launches: usize,
     pub already_open: usize,
@@ -185,6 +189,7 @@ pub fn plan(
     } else {
         BTreeMap::new()
     };
+    let corners = corners(session, &placements, &geometry);
 
     // Which saved windows are already on screen, paired the way the sweep
     // pairs arrivals. A terminal open on workspace 2 is the one saved there,
@@ -202,6 +207,7 @@ pub fn plan(
         opts,
         use_uwsm,
         geometry,
+        corners,
         open,
         arranged: HashSet::new(),
         steps: Vec::new(),
@@ -242,6 +248,7 @@ pub fn plan(
     RestorePlan {
         steps: planner.steps,
         geometry: planner.geometry,
+        corners: planner.corners,
         launches,
         already_open: planner.already_open,
         not_open: planner.not_open,
@@ -289,6 +296,7 @@ struct Planner<'a> {
     opts: &'a RestoreOptions,
     use_uwsm: bool,
     geometry: BTreeMap<usize, Geometry>,
+    corners: BTreeMap<usize, [i32; 2]>,
     /// Saved windows that are already on screen, and as which.
     open: HashMap<usize, &'a Window>,
     /// Workspaces that are arranged once their windows are there.
@@ -312,7 +320,8 @@ impl<'a> Planner<'a> {
         let client = &self.session.clients[index];
         let command = self.command(client);
         let placed = with_geometry(client, self.geometry.get(&index));
-        let call = launch(&command, &client.workspace, &placed);
+        let corner = self.corners.get(&index).copied().unwrap_or_default();
+        let call = launch(&command, &client.workspace, &placed, corner);
         (command, call)
     }
 
@@ -727,6 +736,31 @@ fn carried_geometry(
         }
     }
     out
+}
+
+/// Where the monitor of each floating window sat, or sits for one that was
+/// carried to it.
+fn corners(
+    session: &Session,
+    placements: &BTreeMap<&str, Placement<'_>>,
+    carried: &BTreeMap<usize, Geometry>,
+) -> BTreeMap<usize, [i32; 2]> {
+    // An 0.1.x snapshot does not say. Most likely nothing was moved since.
+    let recorded = session.loaded_from.unwrap_or(session.schema_version) >= 2;
+    let floating = session.clients.iter().enumerate();
+    floating
+        .filter(|(_, c)| c.floating)
+        .filter_map(|(index, client)| {
+            let name = client.monitor.as_str();
+            let live = placements.get(name).and_then(|p| p.live());
+            let saved = session.monitors.iter().find(|m| m.name == name);
+            let corner = match saved.filter(|_| recorded && !carried.contains_key(&index)) {
+                Some(monitor) => monitor.position,
+                None => live.map(|o| [o.x, o.y])?,
+            };
+            Some((index, corner))
+        })
+        .collect()
 }
 
 /// `client` with its geometry replaced, when the plan moves it.
@@ -1447,7 +1481,8 @@ mod tests {
             monitor: "DP-1".into()
         }));
         assert!(p.geometry.is_empty(), "no fitting unless asked for");
-        assert!(spawn_call(&p, "obsidian").contains("move = {2816, 100}"));
+        // Where it was on the monitor that is gone, on whichever it opens.
+        assert!(spawn_call(&p, "obsidian").contains("move = {1280, 100}"));
     }
 
     #[test]
