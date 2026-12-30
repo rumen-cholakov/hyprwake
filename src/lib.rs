@@ -38,6 +38,7 @@ pub mod systemd;
 pub mod text;
 pub mod topology;
 pub mod undo;
+pub mod verify;
 pub mod watchlock;
 pub mod wayland;
 pub mod workspace;

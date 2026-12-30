@@ -194,6 +194,37 @@ pub fn history(
     ExitCode::SUCCESS
 }
 
+pub fn verify(name: Option<String>, json: bool, config: &Config, dir: &Path) -> ExitCode {
+    let name = session_name(name, config);
+    let session = match load_session(&name, dir) {
+        Ok(session) => session,
+        Err(e) => return fail(e),
+    };
+    let (live, monitors) = match (RealHyprctl.get_clients(), RealHyprctl.get_monitors()) {
+        (Ok(live), Ok(monitors)) => (live, monitors),
+        (Err(e), _) | (_, Err(e)) => return fail(e),
+    };
+    let f = hyprwake::verify::compare(&session, &live, &monitors);
+    if json {
+        return print_json(&f, true);
+    }
+    println!(
+        "{}% of '{name}': of {}, {} open, {} on their workspace, {} on their monitor, \
+         {} in their state, {} in their place.",
+        f.score,
+        count(f.windows, "window"),
+        f.open,
+        f.on_workspace,
+        f.on_monitor,
+        f.in_state,
+        f.in_place
+    );
+    for line in &f.differences {
+        println!("  {line}");
+    }
+    ExitCode::SUCCESS
+}
+
 /// Open a session in an editor, and store it only if it still is one.
 pub fn edit(name: Option<String>, config: &Config, dir: &Path) -> ExitCode {
     let name = session_name(name, config);

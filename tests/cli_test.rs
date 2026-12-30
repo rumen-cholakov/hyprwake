@@ -174,7 +174,7 @@ fn a_misspelt_setting_is_named_on_stderr() {
 fn a_name_that_is_a_path_is_refused_by_every_command_that_takes_one() {
     let dir = tempfile::TempDir::new().unwrap();
     std::fs::write(dir.path().join("victim.json"), "{}").unwrap();
-    for command in ["delete", "restore", "diff", "edit", "open"] {
+    for command in ["delete", "restore", "diff", "edit", "open", "verify"] {
         in_home(&dir)
             .args([command, "../../../victim"])
             .assert()

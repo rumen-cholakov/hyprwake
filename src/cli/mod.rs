@@ -73,6 +73,12 @@ enum Commands {
         #[arg(long, value_name = "TIME", requires = "at")]
         with: Option<String>,
     },
+    /// Score how closely the desktop matches a saved session
+    Verify {
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Edit a saved session in $EDITOR
     Edit { name: Option<String> },
     /// Delete a saved session
@@ -184,6 +190,7 @@ pub fn run() -> ExitCode {
             sessions::history(name, limit, json, config, dir)
         }
         Commands::Diff { name, at, with } => sessions::diff(name, at, with, config, dir),
+        Commands::Verify { name, json } => sessions::verify(name, json, config, dir),
         Commands::Edit { name } => sessions::edit(name, config, dir),
         Commands::Delete { name } => sessions::delete(&name, dir, config),
         Commands::Config { init, force } => setup::config(init, force, config),
