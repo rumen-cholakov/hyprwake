@@ -23,6 +23,8 @@ dirs = "6.0"
 chrono = { version = "0.4", features = ["serde"] }
 which = "8.0"
 thiserror = "2"
+# Post-quantum keys only: no classic X25519, no SSH, no plugins.
+age = { version = "0.13", default-features = false, features = ["armor"] }
 
 [dev-dependencies]
 tempfile = "3"

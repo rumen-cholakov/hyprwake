@@ -56,6 +56,11 @@
 - **Adapters**: support for more programs as small TOML files, shipped off.
   `tmux`, `nvim-session` and `ssh` come with it, and your own go in
   `~/.config/hyprwake/adapters/`.
+- **Sessions on other machines.** `hyprwake export` writes a session encrypted
+  with age, to post-quantum keys. `import` moves its paths to this home
+  directory, shows the commands it would run and asks before storing it.
+  `send HOST` does it over ssh, and several machines can share a synced
+  folder. `hyprwake key` prints your public key. Building now needs Rust 1.89.
 - **Asking first.** `[tui] confirm` lists programs to ask about before running
   them again.
 - **Hooks** around saves and restores, a reason for every restore, and a

@@ -142,6 +142,10 @@ hyprwake pick                   # choose a session from a menu
 hyprwake edit NAME              # in $EDITOR; checked before it is stored
 hyprwake list -v                # saved sessions, and what is in them
 hyprwake delete NAME
+hyprwake key                    # your public key, for exports made to you
+hyprwake export NAME -o FILE    # encrypted; --to KEY for another machine
+hyprwake import FILE            # shows what it would run, then stores it
+hyprwake send HOST [NAME]       # the same over ssh, in one step
 
 hyprwake watch                  # save when the layout settles (event-driven)
 hyprwake watch --replace        # take over from a watcher already running
@@ -191,6 +195,16 @@ Every save that finds a changed desktop is also added to a history, kept for
 read it, and a session you deleted can be brought back from it. It is stored
 beside the sessions, as private as they are.
 
+### Other machines
+
+`hyprwake export` writes a session encrypted with
+[age](https://age-encryption.org), to your own key or to the one
+`hyprwake key` prints on another machine. `hyprwake import` moves paths to the
+home directory there, shows the commands the session would run, and asks
+before storing it. `hyprwake send HOST` does both over ssh, without asking.
+Several machines can also share a synced folder. See
+[docs/SHARING.md](docs/SHARING.md).
+
 ## Safety rails
 
 Unattended saving is only safe with guards, and the ones here were learned the
@@ -227,6 +241,11 @@ the last 14 days; `[history] days = 0` stops recording. The log lives in
 `~/.local/state/hyprwake/`. Treat both directories as private desktop state:
 do not share a snapshot or log without reviewing it, and avoid placing secrets
 in command-line arguments.
+
+An export is encrypted unless you pass `--plain`. It is not signed, so read
+the commands `import` shows before you accept a file. Stored sessions and the
+key in `~/.config/hyprwake/age.txt` are not encrypted; only your user can read
+them.
 
 `hyprwake support-bundle` writes a new owner-only JSON report with platform
 metadata and redacted `doctor` checks. It deliberately excludes snapshots,
@@ -404,6 +423,13 @@ enable = ["tmux", "nvim-session", "ssh"]  # see `hyprwake adapters`
 
 [tui]
 confirm = ["ssh"]            # ask in the terminal before running it again
+
+[paths]                      # for sessions from another machine
+"~/Work" = "/data/work"      # directories that are elsewhere on this one
+
+[share]
+host = "laptop"              # this machine's name in a synced folder
+send = ["ssh", "{host}", "hyprwake", "import", "-", "--yes", "--force"]
 
 [hooks]                      # shell commands, stopped after timeout_secs (10)
 pre_save = "…"               # failing one of the pre_ hooks cancels the

@@ -5,6 +5,7 @@ mod restore;
 mod save;
 mod sessions;
 mod setup;
+mod share;
 mod status;
 
 use clap::{CommandFactory, Parser, Subcommand};
@@ -83,6 +84,14 @@ enum Commands {
     Edit { name: Option<String> },
     /// Delete a saved session
     Delete { name: String },
+    /// Write a session to take to another machine, encrypted
+    Export(share::ExportArgs),
+    /// Store a session that comes from another machine
+    Import(share::ImportArgs),
+    /// Store a session on another machine, over ssh
+    Send(share::SendArgs),
+    /// Print the public key others encrypt to, making the key if there is none
+    Key,
     /// Show or create the config file
     Config {
         /// Write a config seeded from this machine
@@ -199,6 +208,10 @@ pub fn run() -> ExitCode {
         Commands::Verify { name, json } => sessions::verify(name, json, config, dir),
         Commands::Edit { name } => sessions::edit(name, config, dir),
         Commands::Delete { name } => sessions::delete(&name, dir, config),
+        Commands::Export(args) => share::export(args, config, dir),
+        Commands::Import(args) => share::import(args, config, dir),
+        Commands::Send(args) => share::send(args, config, dir),
+        Commands::Key => share::key(),
         Commands::Config { init, force } => setup::config(init, force, config),
         Commands::Watch { name, replace } => save::watch(name, replace, config, dir),
         Commands::Daemon { name } => save::daemon(name, config, dir),

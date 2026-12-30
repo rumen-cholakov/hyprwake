@@ -32,6 +32,7 @@ pub mod runlock;
 pub mod save;
 pub mod service;
 pub mod session;
+pub mod share;
 pub mod skip;
 pub mod storage;
 pub mod support;

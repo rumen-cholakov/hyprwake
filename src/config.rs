@@ -38,6 +38,43 @@ pub struct Config {
     pub hooks: HookConfig,
     #[serde(default)]
     pub adapters: AdapterConfig,
+    /// Directories that are elsewhere on this machine, for sessions that come
+    /// from another: old prefix -> new prefix.
+    #[serde(default)]
+    pub paths: BTreeMap<String, String>,
+    #[serde(default)]
+    pub share: ShareConfig,
+}
+
+/// Taking sessions to other machines; see [`crate::share`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShareConfig {
+    /// What this machine is called in a synced folder: its hostname, unless
+    /// two of them have the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// What `hyprwake send` pipes a session into, unencrypted. `{host}` is
+    /// the machine it was told to send to.
+    #[serde(default = "default_send")]
+    pub send: Vec<String>,
+}
+
+fn default_send() -> Vec<String> {
+    [
+        "ssh", "{host}", "hyprwake", "import", "-", "--yes", "--force",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+impl Default for ShareConfig {
+    fn default() -> Self {
+        ShareConfig {
+            host: None,
+            send: default_send(),
+        }
+    }
 }
 
 /// Which adapters are on; see [`crate::adapters`].
@@ -703,6 +740,8 @@ impl Default for Config {
             history: HistoryConfig::default(),
             hooks: HookConfig::default(),
             adapters: AdapterConfig::default(),
+            paths: BTreeMap::new(),
+            share: ShareConfig::default(),
         }
     }
 }
