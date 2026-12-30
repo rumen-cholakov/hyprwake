@@ -68,10 +68,45 @@ reboots confirm them.
   - TUIs run by an interpreter, recognised by their script's name;
   - the restored session kept as `prerestore`;
   - a watcher that notices resizes.
-- **Testing.** The suite has 364 tests, all against doubles. Nested Hyprland
+- **Testing.** At 0.2.0 the suite had 364 tests, all against doubles. Nested Hyprland
   sessions (agent-stack's harness) run real round trips, and the release
   gate passes 10 of its 12 cases on one machine. The compatibility matrix
   has no rows from real reboots yet.
+
+## Since 0.2.0 (unreleased)
+
+Most of Phases 1 to 3 that can be written and tested on one machine is done.
+What is left needs real hardware, real reboots, other projects or a decision.
+The phases below keep their original wording; this table says where each
+stands. "Headless" means tested against a real Hyprland in
+`tests/headless`, not only against doubles.
+
+| Phase | Item | Status |
+|---|---|---|
+| 1 | Real hardware, then defaults | **Open.** Needs release-gate cases 6 and 7 and reports from real reboots. One finding for the decision: with the default `reading-order`, two tiled windows can come back swapped, because dwindle opens a window on the side the mouse is on. `best-effort` does not have this problem |
+| 1 | Test harness with a real compositor | **Partly.** `tests/headless/run.sh` runs 15 cases. It is not in CI: it needs a GPU render node, which GitHub's standard runners do not have |
+| 1 | Layouts and groups around windows hyprwake does not launch | Done, headless |
+| 1 | `restore --layout-only` | Done, headless |
+| 1 | Monitor hotplug and profiles | Done (opt-in). Hotplug is headless; profiles only against doubles |
+| 1 | Launch commands that hold up | Done, against doubles |
+| 1 | Final snapshot; skip the next restore | Done, headless except for the systemd unit at a real logout |
+| 2 | Providers become adapters | **Partly.** Adapters are TOML files, embedded or in `~/.config/hyprwake/adapters/`, so one can be added without a release. `[apps]` and `[tui.resume]` still exist beside them |
+| 2 | Community registry | **Open.** Three adapters ship: tmux, nvim-session, ssh. zellij, screen, mosh, helix and emacs were not installed here to test against |
+| 2 | Browser profiles beyond the first | **Open** |
+| 2 | Confirm before running | Done, headless |
+| 2 | Hooks, restore reason, notification | Done, against doubles |
+| 2 | Graceful close | Done, headless: `close --all` |
+| 3 | A stable schema | **Partly.** A JSON Schema is published and tested against what is written. The per-compositor section, which has to come before freezing it, is open |
+| 3 | Contexts and templates | Done, headless. Not bound to a git branch |
+| 3 | History, `--at`, `undo`, diffs, retention | Done. Plain files; a test holds a busy day under 1 MB |
+| 3 | edit, picker, Waybar module | Done, against doubles. The history TUI is open |
+| 3 | Encryption at rest | **Open** |
+| 4 | Keep the core neutral | Done: only `src/hyprctl.rs` builds Hyprland's dispatch strings |
+| 4 | Upstream dispatchers, crate split, backends, naming | **Open** |
+| 5 | `doctor` reports `xdg-session-management` | Done |
+| 5 | The protocol itself, 1.0 packaging | **Open** |
+| 6 | Measured fidelity | **Partly.** `hyprwake verify` scores a restore; nothing is sent anywhere |
+| 6 | Handoff, tailcat, crash continuity, shared templates | **Open** |
 
 ## Phase 1: placement you can trust (0.2.x–0.3)
 
@@ -311,10 +346,9 @@ is for `doctor` to report whether the compositor offers it.
 - **Keep the core compositor-neutral.** This applies from now on, not only in
   Phase 4, so that the crate split is a refactor:
   - Compositor access goes through one trait: `HyprctlClient` today,
-    `Compositor` after the split. The Lua dispatch strings (`hl.dsp.*`) are
-    still built in `plan.rs`, `restore.rs` and `layout.rs`. They move behind
-    the trait as those modules are touched, and new code adds none outside
-    it.
+    `Compositor` after the split. Everything else describes what it wants as
+    an `Action`, and only `hyprctl.rs` turns one into a Lua dispatch string
+    (`hl.dsp.*`). New code adds none outside it.
   - Matching, providers, safety rails and history work on neutral types
     (windows, workspaces, monitors), never on Hyprland's JSON.
   - Hyprland-only capabilities (dwindle and master trees, groups, special
@@ -350,7 +384,7 @@ is for `doctor` to report whether the compositor offers it.
 |---|---|
 | Phase 1 | When each opt-in becomes a default, and on what evidence |
 | Phase 2 | Adapter format: declarative TOML only, or also sandboxed scripts? |
-| Phase 3 | History storage: plain files with dedup, or an embedded store (SQLite)? |
+| Phase 3 | History storage: plain files with dedup are in place, and stay under budget. Keep them, or move to an embedded store (SQLite)? |
 | Phase 4 | Which backend comes second (niri or sway); the name; the crate split; plugin vs upstream-only for Hyprland gaps |
 | Phase 5 | How deep to go into the Hyprland protocol implementation |
 | Phase 6 | Sync transport: bring-your-own folder, a tailcat peer link, or both |

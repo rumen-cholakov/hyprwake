@@ -29,7 +29,7 @@ hyprwake doctor               # what would happen if you did
 | TUIs | `nvim`, `yazi`, `btop`, `lazygit`… relaunched inside the terminal, in their own directory |
 | Sessions | a program that can reopen its own session is asked to — Claude Code and codex come back on the same conversation, not a blank one |
 | Floating windows | pixel-exact position and size |
-| Tiling | opt-in: each workspace's dwindle or master split tree, read back from window geometry and rebuilt split by split when it was read cleanly; reading order otherwise |
+| Tiling | opt-in: each workspace's dwindle or master split tree, read back from window geometry and rebuilt when it was read cleanly, also around windows a program reopens itself; reading order otherwise |
 | Window state | pinned, fullscreen, maximized |
 | Window groups | opt-in: tabbed groups rebuilt as groups, tabs in their saved order; separate windows otherwise |
 | Browser profiles | one window per profile, each on its own workspace — Chromium family via `Local State`, Firefox family via `profiles.ini` |
@@ -62,6 +62,9 @@ nothing, while an idle desktop writes nothing at all.
 cargo install --git https://github.com/rumen-cholakov/hyprwake --tag v0.2.0
 ```
 
+This page describes the development version. What is newer than v0.2.0 is under
+*Unreleased* in the [changelog](CHANGELOG.md).
+
 Or take the binary from a [release](https://github.com/rumen-cholakov/hyprwake/releases)
 and put it on your PATH, or build a package from the `PKGBUILD` in this repo:
 
@@ -77,7 +80,10 @@ hyprwake install
 
 That installs a systemd user unit for the watcher — bound to
 `graphical-session.target`, `Restart=always`, so a watcher that dies comes
-back instead of leaving you unprotected until the next reboot.
+back instead of leaving you unprotected until the next reboot. As the session
+stops, the unit takes one last snapshot, which is dropped if windows are
+already gone. `doctor` says when the installed unit is from an older version;
+`hyprwake install` updates it.
 
 On Omarchy it also drops three hooks: restore and the watcher into
 `post-boot.d`, and an exact snapshot into `post-update.d` so the
@@ -117,13 +123,23 @@ tracked in [the compatibility matrix](docs/COMPATIBILITY.md).
 ```sh
 hyprwake save [NAME]            # snapshot; NAME defaults to "latest"
 hyprwake restore [NAME]         # reopen it
-hyprwake restore --dry-run      # print every dispatch instead of running it
+hyprwake restore --dry-run      # print the plan instead of running it;
+                                # -v shows every dispatch
 hyprwake restore --dry-run --json  # the same plan, as structured actions
 hyprwake restore --max-age 7d   # skip a session older than this
 hyprwake restore --force        # restore even though windows are open
 hyprwake restore --missing-only # open only what is missing, leave the rest
+hyprwake restore --layout-only  # launch nothing, put open windows back
 hyprwake restore --topology saved  # only onto the monitors it was saved on
+hyprwake restore --at "yesterday 17:00"  # the desktop as it was then
+hyprwake restore --skip-next    # not at the next login, just this once
+hyprwake undo                   # reopen what you closed in the last 10 minutes
+hyprwake history                # the desktops this session went through
 hyprwake diff                   # what is missing, unexpected or moved, by class
+hyprwake diff --at 2h           # the same, against two hours ago
+hyprwake verify                 # score how closely the desktop matches
+hyprwake pick                   # choose a session from a menu
+hyprwake edit NAME              # in $EDITOR; checked before it is stored
 hyprwake list -v                # saved sessions, and what is in them
 hyprwake delete NAME
 
@@ -136,13 +152,44 @@ hyprwake autosave --now         # snapshot and rotate
 hyprwake status                 # concise restore/watcher health summary
 hyprwake doctor                 # check the whole pipeline
 hyprwake doctor --json          # same checks, structured for local scripts
+hyprwake status --waybar        # one line for a Waybar custom module
 hyprwake providers [CLASS]      # which provider handles each window class
+hyprwake adapters               # support for more programs, and what is on
+hyprwake close --all            # save, then close every window before a shutdown
+hyprwake completions bash       # or zsh, fish
 hyprwake support-bundle         # sanitized diagnostic report for an issue
 hyprwake config --init          # write a config seeded from this machine
 ```
 
 Named sessions are ordinary snapshots you can keep: `hyprwake save work`, then
 `hyprwake restore work` whenever you want that layout back.
+
+### Contexts
+
+A context is a session limited to some workspaces, which opens and closes as
+one thing beside whatever else is open:
+
+```sh
+hyprwake save thesis -w 3 -w 4  # what is on workspaces 3 and 4
+hyprwake close thesis           # save it as it is now, close its windows
+hyprwake open thesis            # bring it back; the rest is left alone
+hyprwake switch on-call         # close the open context, open another
+```
+
+With `--project DIR` it becomes a template. Paths under that directory follow
+whichever directory you open it for:
+
+```sh
+hyprwake save rust-dev -w 5 --project ~/Work/hyprwake
+hyprwake open rust-dev --project ~/Work/other-crate
+```
+
+### History
+
+Every save that finds a changed desktop is also added to a history, kept for
+14 days (`[history] days`, 0 for none). `restore --at`, `diff --at` and `undo`
+read it, and a session you deleted can be brought back from it. It is stored
+beside the sessions, as private as they are.
 
 ## Safety rails
 
@@ -162,7 +209,11 @@ hard way:
   `--force` overrides it; `--missing-only` is usually what you actually
   wanted — it opens what is absent and leaves everything else alone.
 - **Sessions age out.** The boot hook passes `--max-age`, so a machine that
-  has been off for a week does not reopen last week's work.
+  has been off for a week does not reopen last week's work. The session is
+  not lost: it is kept as `previous`, and the notification says so.
+- **The last login is set aside.** The first save of a login replaces what the
+  login before it left, so that is first kept as `previous`.
+- **One restore at a time**, and nothing is saved while one runs.
 - **Everything is logged** to `~/.local/state/hyprwake/hyprwake.log`, because
   a restore that runs from a boot hook has nowhere else to complain.
 
@@ -171,7 +222,8 @@ hard way:
 Snapshots in `~/.local/share/hyprwake/sessions/` record window titles (current
 and initial), application command lines and executable paths, working
 directories, workspace names, and browser profile names so they can be
-restored. The log lives in
+restored. `history/` in the same directory holds the same kinds of data for
+the last 14 days; `[history] days = 0` stops recording. The log lives in
 `~/.local/state/hyprwake/`. Treat both directories as private desktop state:
 do not share a snapshot or log without reviewing it, and avoid placing secrets
 in command-line arguments.
@@ -317,10 +369,14 @@ every split's direction from its shape, so a rebuilt tree reflows when a
 window is resized — `doctor` warns about it. A workspace is launched in
 reading order instead, and `--verbose` says why, when its tree was read below
 the confidence bar (a pseudotiled window, gaps that are not the configured
-ones), when it already has windows open, when one of its windows is reopened
-by its own program rather than launched, or when it is a special workspace.
+ones), when other windows are tiled on it, or when it is a special workspace.
 `hyprwake diff` reports a workspace whose windows are all open but tiled
 differently from the snapshot.
+
+When one of the windows is reopened by its own program, or some are already
+open, the workspace is arranged once they are all there. Its windows are moved
+out of sight for a moment and put back in order. That is also what
+`restore --layout-only` does.
 
 Window groups come back as separate windows unless you ask for them:
 
@@ -332,9 +388,38 @@ groups = "regroup"           # rebuild each group, tabs in their saved order
 A group is rebuilt by launching its first window, making it a group, and
 launching the others while the group has focus, so Hyprland's
 `group:auto_group` (on by default) takes each one in; every member is checked
-after it opens. A group whose windows a program reopens itself — a browser's
-second window — or that spans workspaces comes back as separate windows, and
-the report says why.
+after it opens. A group with windows a program reopens itself — a browser's
+second window — is put together once they are open. One that spans workspaces
+comes back as separate windows, and the report says why.
+
+More that is off until you ask for it:
+
+```toml
+[monitors]
+hotplug = true               # when a monitor is attached or detached, move
+                             # workspaces back to where they last were with
+                             # that set of monitors
+
+[[monitors.profiles]]        # or arrange by a session of your choice when
+monitors = ["eDP-1", "Dell"] # exactly these are attached
+session = "docked"
+
+[adapters]
+enable = ["tmux", "nvim-session", "ssh"]  # see `hyprwake adapters`
+
+[tui]
+confirm = ["ssh"]            # ask in the terminal before running it again
+
+[hooks]                      # shell commands, stopped after timeout_secs (10)
+pre_save = "…"               # failing one of the pre_ hooks cancels the
+post_save = "…"              # save or the restore
+pre_restore = "…"
+post_restore = "…"           # HYPRWAKE_EVENT, HYPRWAKE_SESSION and
+                             # HYPRWAKE_REASON (boot, crash, manual, update)
+```
+
+A restore at login reports by desktop notification; `[restore] notify = false`
+turns that off.
 
 For an application none of the built-in kinds fits, `kind = "external"`
 hands capture and relaunch to a helper program you write, speaking JSON;
@@ -347,22 +432,15 @@ table when you list any — and are read into the same providers.
 
 ## What it cannot do
 
-- **Groups of windows hyprwake does not launch.** `groups = "regroup"`
-  rebuilds a group by launching its members into it, one at a time, while it
-  has focus — Hyprland 0.56.2 cannot put an existing window into a group by
-  address (`window.move { into_group }` ignores the window it is given and
-  moves the focused one). Members a program reopens on its own arrive when
-  they arrive, so their group comes back as separate windows. Which tab of a
-  group was showing is not recorded; the restore ends on the window that had
-  focus.
+- **Which tab of a group was showing.** It is not recorded; the restore ends
+  on the window that had focus. A group that spans workspaces, or was on a
+  special one, comes back as separate windows.
 - **Every tiling, every time.** The split tree is inferred from window
   geometry — Hyprland does not expose it — and rebuilt only where it was read
   cleanly, with `[restore] layout = "best-effort"`, which is not the default.
-  Windows reopened by their own program (a browser's second window, an
-  Electron app's) arrive when they arrive, so a workspace holding one comes
-  back in reading order; so do fullscreen and grouped windows' workspaces,
-  special workspaces, and layouts other than dwindle and master (scrolling,
-  centred master, a plugin's). Floating windows are always exact.
+  Workspaces with a fullscreen window or a window group, special workspaces,
+  and layouts other than dwindle and master (scrolling, centred master, a
+  plugin's) come back in reading order. Floating windows are always exact.
 - **In-app state.** Scrollback, unsaved edits, scroll positions — except
   where a program can reopen its own session, which is what `[tui.resume]`
   is for. Content
@@ -370,25 +448,30 @@ table when you list any — and are read into the same providers.
   would expect: browsers restore their tabs, editors their sessions, document
   viewers their last file. True per-window state restoration needs the Wayland
   `xdg-session-management` protocol, which Hyprland does not implement yet.
-- **D-Bus-activated apps** whose `/proc` cmdline says nothing useful.
+- **Programs that cannot be found again.** When `/proc` says nothing useful,
+  the application's `.desktop` file is used. If there is none either, `doctor`
+  names the window.
 - **A different kernel.** Nothing here is a memory image; that is the point.
 
 ## Where it is going
 
-[docs/ROADMAP.md](docs/ROADMAP.md): finishing 0.2 on real hardware, then a
-snapshot timeline with `undo`, editor sessions, and the native session
+[docs/ROADMAP.md](docs/ROADMAP.md): confirming the opt-ins on real hardware so
+they can become defaults, then other compositors, and the native session
 protocol when Hyprland grows it.
 
 ## Development
 
 ```sh
-cargo test        # 364 tests, no compositor required
+cargo test        # no compositor required
 cargo clippy --all-targets
+tests/headless/run.sh   # round trips in a real Hyprland that nobody can see
 ```
 
 The compositor and `/proc` both sit behind traits with test doubles, so
 capture, restore, matching and the sweep are all exercised without a running
-Hyprland.
+Hyprland. The headless suite covers what a double cannot: each case starts a
+compositor of its own in a sandbox, without a window on your screen. It needs
+Hyprland, cage, bubblewrap, foot, python, a C compiler and a GPU.
 
 ### Keeping the installed copy current
 

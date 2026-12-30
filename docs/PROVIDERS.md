@@ -138,6 +138,9 @@ that did exactly this — see the 0.2.0 changelog.
 
 ### Session managers: the tmux recipe
 
+This recipe ships as an adapter: `[adapters] enable = ["tmux"]` turns it on
+as it stands here.
+
 ```toml
 [tui]
 programs = ["nvim", "yazi", "btop", "tmux: client"]
@@ -184,7 +187,7 @@ with the version recorded.
 | Program | Status | Notes |
 |---|---|---|
 | herdr | shipped | Validated against 0.8.2. Needs nothing: `--session <name>` survives in the client's argv and is replayed, and both `herdr --session <name>` and `herdr session attach <name>` restart a stopped session with its workspaces. |
-| tmux | recipe | Validated against tmux 3.7c in a nested compositor. The client's process name is `tmux: client`, and its server does not survive a reboot, so replaying `tmux attach -t work` would fail and close the terminal. The recipe below asks the server which session the client was on, by its pid, and comes back as `tmux new-session -A -s <name>` — attaching if tmux-resurrect restored the session, creating it otherwise — keeping any `-S`/`-L`/`-f`. Not a default: it changes what a terminal running tmux comes back as. |
+| tmux | adapter | Validated against tmux 3.7c in a nested compositor. The client's process name is `tmux: client`, and its server does not survive a reboot, so replaying `tmux attach -t work` would fail and close the terminal. The recipe below asks the server which session the client was on, by its pid, and comes back as `tmux new-session -A -s <name>` — attaching if tmux-resurrect restored the session, creating it otherwise — keeping any `-S`/`-L`/`-f`. Not a default: it changes what a terminal running tmux comes back as. |
 | zellij, screen, abduco | recipe | Not installed on the validation machine. |
 
 ### Terminals
@@ -228,14 +231,41 @@ page instead. Firefox has no equivalent switch — only its
 
 ### Out of scope for 0.2.0
 
-- **Editor sessions.** nvim, helix and emacs are reopened at the right
-  directory but not at the right session (`Session.vim`, desktop.el). That is
-  a third mechanism, neither `fd_glob` nor `id_command`.
+- **Editor sessions.** helix and emacs are reopened at the right directory
+  but not at the right session (desktop.el). For nvim there is an adapter
+  now, `nvim-session`: it opens the `Session.vim` in the directory.
 - **Remote shells and containers.** A terminal running `ssh`, `docker exec`,
   `distrobox enter` or `toolbox enter` comes back as a local shell where the
   host shell stood — the remote or container shell is not a descendant of the
   terminal, so the local directory is what is captured, and it exists.
-  Reconnecting automatically at boot is deliberately not done.
+  Reconnecting automatically at boot is deliberately not done. The `ssh`
+  adapter puts the question in the terminal instead: nothing connects until
+  you say so.
+
+## Adapters
+
+An adapter is a TOML file with support for one program: any of the tables
+above, and an `[adapter]` table with its `name`, `version` and `description`.
+
+```toml
+[adapter]
+name = "ssh"
+version = 1
+description = "Reconnect a terminal that was in an ssh session, after asking"
+
+[tui]
+programs = ["ssh"]
+confirm = ["ssh"]
+```
+
+- **Shipped ones are off** until named in `[adapters] enable`.
+- **Your own** go in `~/.config/hyprwake/adapters/` and are on because they
+  are there; `[adapters] disable` turns one off. An adapter can name commands
+  to run, so a file somebody else could change is not used, and `doctor`
+  says so.
+- **Your config wins** over any adapter.
+
+`hyprwake adapters` lists them all, and which are on.
 
 ## External providers
 

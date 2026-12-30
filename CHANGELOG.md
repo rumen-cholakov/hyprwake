@@ -1,5 +1,67 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A session refused as too old is no longer lost.** The boot restore
+  refused it without a word, and the watcher then saved the new, nearly empty
+  desktop over it. It is now kept as `previous`, the refusal is logged and
+  shown as a notification, and `hyprwake restore previous` opens it.
+- **The first save of a login no longer destroys what the last login left.**
+  That is set aside as `previous` first. A boot restore that runs after the
+  watcher's first save uses it.
+- **A helper that closed its output and kept running froze the watcher.** The
+  wait for id commands and external providers had no limit at that point. All
+  helpers now share one time limit, and are stopped with everything they
+  started.
+- **Nothing is saved while a restore runs**, and two restores cannot run at
+  once. Before, the watcher could record a half-restored desktop.
+- **A session name could be a path.** `hyprwake delete ../../x` left the
+  sessions directory. Names are now checked by every command.
+- **Settings that do not exist are named** instead of being ignored.
+- Sessions, history and the log can be read only by you, and a power cut
+  during a write leaves the old file in place.
+
+### New
+
+- **`restore --layout-only`** puts the windows already open back where they
+  were and launches nothing.
+- **Layouts and groups with windows a program reopens itself** are rebuilt
+  once those windows are open, instead of being skipped (still opt-in).
+- **History.** Every changed desktop is kept for 14 days: `hyprwake history`,
+  `restore --at "yesterday 17:00"`, `diff --at … --with …`, and `hyprwake undo`
+  for what you just closed. A test holds a busy day to under 1 MB.
+- **Contexts.** `save NAME --workspace 3`, then `open`, `close` and `switch`.
+  `--project DIR` makes one a template for other directories.
+- **Monitor hotplug** (opt-in: `[monitors] hotplug`). Workspaces return to
+  where they last were with the same monitors, or follow a session chosen
+  with `[[monitors.profiles]]`.
+- **A last snapshot as the session stops**, `restore --skip-next`, and
+  `close --all` to end programs cleanly before a shutdown. Run
+  `hyprwake install` again to update the watcher unit.
+- **Launch commands that hold up.** Flatpak, AppImage and Nix wrappers are
+  recognised, and `.desktop` files used when `/proc` says nothing useful.
+  `doctor` names windows whose program cannot be found again.
+- **Adapters**: support for more programs as small TOML files, shipped off.
+  `tmux`, `nvim-session` and `ssh` come with it, and your own go in
+  `~/.config/hyprwake/adapters/`.
+- **Asking first.** `[tui] confirm` lists programs to ask about before running
+  them again.
+- **Hooks** around saves and restores, a reason for every restore, and a
+  notification after an unattended one.
+- **`hyprwake verify`** scores how closely the desktop matches a session.
+- `pick`, `edit`, `status --json` and `--waybar`, `list --json`, and shell
+  completions. A [JSON Schema](docs/session.schema.json) for sessions.
+- `doctor` says whether the compositor offers `xdg-session-management`.
+
+### Changed
+
+- **The watcher sleeps when nothing happens.** It used to wake twice a second.
+- **Hyprland is asked over its socket**, not by starting `hyprctl` each time.
+- Late windows are looked for every 100 ms, not every second.
+- `restore --dry-run` shows each dispatch only with `-v`.
+
 ## 0.2.0
 
 ### Security

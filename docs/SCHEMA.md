@@ -25,6 +25,11 @@ before sharing one.
 | 1 | 0.1.0 – 0.1.3 | The original format. No `schema_version` field. |
 | 2 | 0.2.0 | `schema_version`, `created_by`, per-workspace records with the inferred split tree, monitor identity, window identity, provider attribution. Every addition defaults when absent, so v1 → v2 only stamps the version. |
 
+[session.schema.json](session.schema.json) is the same thing as a JSON Schema,
+for tools that read or write sessions. A test holds it against what is
+written. It is not frozen yet: placement that only Hyprland has is still to
+move into a section of its own (docs/ROADMAP.md, Phase 3).
+
 The external provider contract (`docs/PROVIDERS.md`) is versioned separately,
 by its own `contract` number.
 
@@ -39,6 +44,9 @@ by its own `contract` number.
 | `name` | string | v1 | The session's name; also the file name. |
 | `created_at` | RFC 3339 timestamp | v1 | When it was saved, UTC. |
 | `hyprland_version` | string | v1 | The compositor that was running. |
+| `instance` | string | v2, after 0.2.0 | Which run of the compositor: tells this login's session from the last one's. Absent when unknown. |
+| `scope` | [string] | v2, after 0.2.0 | The workspaces a context is limited to. Absent for a whole desktop. |
+| `project` | string | v2, after 0.2.0 | The directory a template was made from; `{project}` in its paths stands for whichever one it is opened for. |
 | `monitors` | [Monitor] | v1 | Every attached monitor. |
 | `workspaces` | [Workspace] | v2 | One per workspace that held a window. |
 | `clients` | [Client] | v1 | Every saved window, in the order the compositor listed them. Indices into this list are how other fields refer to a window. |
@@ -81,6 +89,7 @@ Tagged by `node`:
 
 | Field | Type | Since | Meaning |
 |---|---|---|---|
+| `address` | string | v2, after 0.2.0 | The compositor's handle for the window. Means something only while the same `instance` runs. |
 | `class` | string | v1 | Window class. |
 | `initial_class` | string | v1 | The class it announced when it first mapped; found again after an application renames itself. |
 | `title` | string | v1 | Window title. Orders otherwise equal candidates when matching; never decides whether a window matches. |
