@@ -26,9 +26,8 @@
 /// ```text
 /// /tmp/claude-*/*/{id}/*
 /// ```
-use std::io::Read;
+use crate::helper;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::time::Duration;
 
 pub fn extract_id(pattern: &str, path: &str) -> Option<String> {
@@ -206,37 +205,23 @@ fn inert_in_script(value: &str) -> bool {
 /// watcher, and a helper that blocks must not stall the snapshot.
 pub fn run_id_command(command: &[String], timeout: Duration) -> Option<String> {
     let (program, args) = command.split_first()?;
-    let mut child = Command::new(program)
-        .args(args)
+    let mut child = helper::contained(Command::new(program).args(args))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-
-    // The pipe is read on another thread so a wedged helper can be killed
-    // instead of blocking the save.
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stdout.read_to_string(&mut buf);
-        let _ = tx.send(buf);
-    });
-
-    match rx.recv_timeout(timeout) {
-        Ok(output) => {
-            let _ = child.wait();
-            sanitize_id(&output)
-        }
-        Err(_) => {
+    match helper::output(&mut child, MAX_OUTPUT, timeout) {
+        Ok((_, output)) => sanitize_id(&output),
+        Err(helper::TimedOut) => {
             crate::logging::log(format!("resume: id command timed out: {program}"));
-            let _ = child.kill();
-            let _ = child.wait();
             None
         }
     }
 }
+
+/// An id is short; whatever is longer is not one.
+const MAX_OUTPUT: u64 = 64 * 1024;
 
 #[cfg(test)]
 mod tests {

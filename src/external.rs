@@ -17,13 +17,13 @@
 //! The contract is versioned on its own (`CONTRACT`), separately from the
 //! snapshot schema, and documented in `docs/PROVIDERS.md`.
 
+use crate::helper;
 use crate::workspace::WorkspaceRef;
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::time::Duration;
 
 /// Version of the JSON exchanged with helpers. A helper that answers with
@@ -244,16 +244,29 @@ pub fn expand_home(path: &str) -> PathBuf {
 /// else can write. Symbolic links are followed, and the checks apply to what
 /// they point at.
 pub fn trusted(program: &str) -> Result<PathBuf, HelperError> {
-    let path = expand_home(program);
+    let resolved = trusted_file(&expand_home(program))?;
+    let mode = std::fs::metadata(&resolved).map(|m| m.mode()).unwrap_or(0);
+    if mode & 0o100 == 0 {
+        return Err(HelperError::Untrusted {
+            path: resolved.display().to_string(),
+            why: "not executable".to_string(),
+        });
+    }
+    Ok(resolved)
+}
+
+/// A file only you can have written: yours, writable by nobody else, in a
+/// directory nobody else can swap it in.
+pub fn trusted_file(path: &Path) -> Result<PathBuf, HelperError> {
+    let program = path.display().to_string();
     if !path.is_absolute() {
-        return Err(HelperError::NotAFile(program.to_string()));
+        return Err(HelperError::NotAFile(program.clone()));
     }
     let resolved =
-        std::fs::canonicalize(&path).map_err(|_| HelperError::NotAFile(program.to_string()))?;
-    let meta =
-        std::fs::metadata(&resolved).map_err(|_| HelperError::NotAFile(program.to_string()))?;
+        std::fs::canonicalize(path).map_err(|_| HelperError::NotAFile(program.clone()))?;
+    let meta = std::fs::metadata(&resolved).map_err(|_| HelperError::NotAFile(program.clone()))?;
     if !meta.is_file() {
-        return Err(HelperError::NotAFile(program.to_string()));
+        return Err(HelperError::NotAFile(program.clone()));
     }
     let untrusted = |why: &str| HelperError::Untrusted {
         path: resolved.display().to_string(),
@@ -265,9 +278,6 @@ pub fn trusted(program: &str) -> Result<PathBuf, HelperError> {
     }
     if meta.mode() & 0o022 != 0 {
         return Err(untrusted("writable by group or others"));
-    }
-    if meta.mode() & 0o100 == 0 {
-        return Err(untrusted("not executable"));
     }
     let dir = resolved.parent().unwrap_or(Path::new("/"));
     let dir_meta = std::fs::metadata(dir).map_err(|_| untrusted("its directory is unreadable"))?;
@@ -293,8 +303,8 @@ fn run(command: &[String], input: &str, timeout: Duration) -> Result<String, Hel
     let mut child =
         spawn(&path, args).map_err(|e| HelperError::Spawn(shown.clone(), e.to_string()))?;
 
-    // Both pipes on their own threads: a helper that writes before it reads,
-    // or never reads at all, must not wedge the save.
+    // On a thread of its own: a helper that writes before it reads, or never
+    // reads at all, must not wedge the save.
     let mut stdin = child.stdin.take();
     let payload = input.as_bytes().to_vec();
     std::thread::spawn(move || {
@@ -302,26 +312,10 @@ fn run(command: &[String], input: &str, timeout: Duration) -> Result<String, Hel
             let _ = stdin.write_all(&payload);
         }
     });
-    let stdout = child.stdout.take();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(stdout) = stdout {
-            let _ = stdout.take(MAX_OUTPUT).read_to_string(&mut buf);
-        }
-        let _ = tx.send(buf);
-    });
-
-    match rx.recv_timeout(timeout) {
-        Ok(output) => match child.wait() {
-            Ok(status) if status.success() => Ok(output),
-            _ => Err(HelperError::Failed(shown)),
-        },
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(HelperError::Timeout(shown, timeout))
-        }
+    match helper::output(&mut child, MAX_OUTPUT, timeout) {
+        Ok((status, output)) if status.success() => Ok(output),
+        Ok(_) => Err(HelperError::Failed(shown)),
+        Err(helper::TimedOut) => Err(HelperError::Timeout(shown, timeout)),
     }
 }
 
@@ -333,8 +327,7 @@ fn spawn(path: &Path, args: &[String]) -> std::io::Result<std::process::Child> {
     const ETXTBSY: i32 = 26;
     let mut attempt = 0;
     loop {
-        let result = Command::new(path)
-            .args(args)
+        let result = helper::contained(Command::new(path).args(args))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

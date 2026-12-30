@@ -5,7 +5,6 @@
 //! every interesting step is recorded to a file the user can read afterwards.
 //! Ported from the Omarchy fork of hypr-session-restore.
 
-use std::io::Write;
 use std::path::PathBuf;
 
 /// Rotate once the log passes this size, keeping a single `.old` generation.
@@ -42,7 +41,7 @@ pub fn log(msg: impl AsRef<str>) {
 
 fn try_log(msg: &str) -> std::io::Result<()> {
     let dir = state_dir();
-    std::fs::create_dir_all(&dir)?;
+    crate::storage::private_dir(&dir)?;
     let path = log_path();
 
     if let Ok(meta) = std::fs::metadata(&path) {
@@ -52,11 +51,8 @@ fn try_log(msg: &str) -> std::io::Result<()> {
     }
 
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    writeln!(file, "{stamp} {msg}")
+    // One write per line: the watcher and a restore log at the same time.
+    crate::storage::append(&path, format!("{stamp} {msg}\n").as_bytes())
 }
 
 #[cfg(test)]
