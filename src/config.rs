@@ -151,6 +151,10 @@ pub struct RestoreConfig {
     pub layout_min_confidence: f32,
     #[serde(default)]
     pub groups: GroupMode,
+    /// Whether the watcher puts the windows of a program that restarted
+    /// itself, as browsers do to update, back on their workspaces.
+    #[serde(default = "default_true")]
+    pub follow_restarts: bool,
     /// One desktop notification saying how an unattended restore went.
     #[serde(default = "default_true")]
     pub notify: bool,
@@ -175,6 +179,7 @@ impl Default for RestoreConfig {
             layout: LayoutMode::default(),
             layout_min_confidence: default_layout_min_confidence(),
             groups: GroupMode::default(),
+            follow_restarts: true,
             notify: true,
         }
     }

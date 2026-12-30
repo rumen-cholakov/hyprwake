@@ -106,7 +106,8 @@ def wake(*args, ok=True):
     r = subprocess.run(["hyprwake", *args], capture_output=True, text=True)
     out = r.stdout + r.stderr
     print(f"$ hyprwake {' '.join(args)}\n{out}")
-    assert (r.returncode == 0) == ok, f"hyprwake {args} exited with {r.returncode}"
+    want = ok if type(ok) is int else 0 if ok else 1
+    assert r.returncode == want, f"hyprwake {args} exited with {r.returncode}"
     return out
 
 

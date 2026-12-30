@@ -16,12 +16,14 @@
 //! The order in which windows open does not matter: once all of a
 //! workspace's are there, it is tiled as it was in one step.
 
+use crate::awaited::Late;
 use crate::compositor::{alike, Action, Arrangement, Float, Geometry, Output};
 use crate::compositor::{Compositor, CompositorError, Window};
 use crate::config::Config;
 use crate::layout;
 use crate::logging::log;
 use crate::lua::shell_join;
+use crate::outcome::{Became, LayoutOutcome, WindowOutcome};
 pub use crate::plan::RestorePlan;
 use crate::plan::Step;
 use crate::session::{Session, SessionClient};
@@ -74,6 +76,8 @@ pub struct RestoreReport {
     pub monitors_placed: usize,
     /// Groups whose members were restored but not regrouped.
     pub groups_unrestored: usize,
+    /// Those among them that were to be regrouped, and could not be.
+    pub groups_failed: usize,
     /// Groups rebuilt as groups, every member in.
     pub groups_regrouped: usize,
     /// Whether the view and focus were put back.
@@ -90,6 +94,20 @@ pub struct RestoreReport {
     /// were equally good candidates. Each is named in the log.
     pub guessed: usize,
     pub details: Vec<String>,
+    /// What became of each saved window, and of each workspace's layout.
+    /// Empty for a dry run.
+    pub windows: Vec<WindowOutcome>,
+    pub layouts: Vec<LayoutOutcome>,
+    /// Those that did not come in time, for the watcher to look out for.
+    pub awaited: Vec<Late>,
+}
+
+impl RestoreReport {
+    /// Whether everything that was attempted worked.
+    pub fn complete(&self) -> bool {
+        self.failed + self.groups_failed + self.layouts_abandoned == 0
+            && self.windows.iter().all(|w| w.became.good())
+    }
 }
 
 /// A restore that has been decided and passed every check, but not begun.
@@ -305,6 +323,8 @@ struct Executor<'a> {
 
     /// Windows open before the restore, until the sweep takes them as known.
     initial: Vec<Window>,
+    /// Why a saved window could not be launched.
+    failures: HashMap<usize, String>,
     /// The window each saved client turned into, as far as is known.
     paired: HashMap<usize, String>,
     /// Steps carried out before their turn, as soon as their windows had all
@@ -356,6 +376,7 @@ impl<'a> Executor<'a> {
                 ..Default::default()
             },
             initial,
+            failures: HashMap::new(),
             paired: HashMap::new(),
             done: HashSet::new(),
             fullscreen: Vec::new(),
@@ -381,7 +402,54 @@ impl<'a> Executor<'a> {
                 self.straighten();
             }
         }
+        self.conclude();
         self.report
+    }
+
+    /// Look at every window once more, and say what became of each.
+    fn conclude(&mut self) {
+        let live = self.windows();
+        for (index, saved) in self.session.clients.iter().enumerate() {
+            let window = self
+                .paired
+                .get(&index)
+                .and_then(|address| live.iter().find(|w| w.address == *address));
+            let target = self.target(index);
+            let became = match (window, self.failures.get(&index)) {
+                (Some(w), _) if !w.workspace.same(&target.workspace) => Became::Elsewhere {
+                    workspace: w.workspace.selector(),
+                },
+                (Some(w), _) if self.plan.open_before.contains(&w.address) => Became::AlreadyOpen,
+                (Some(_), _) => Became::Restored,
+                (None, Some(why)) => Became::Failed { why: why.clone() },
+                (None, None) if self.opts.layout_only => Became::NotOpen,
+                (None, None) if saved.launch.spawn => Became::NeverAppeared,
+                (None, None) => Became::NotReopened,
+            };
+            if matches!(became, Became::NeverAppeared | Became::NotReopened)
+                && !self.paired.contains_key(&index)
+            {
+                self.report.awaited.push(Late {
+                    client: target.clone(),
+                    mark: format!("{MARK}{index}"),
+                });
+            }
+            self.report.windows.push(WindowOutcome {
+                client: index,
+                class: saved.class.clone(),
+                workspace: target.workspace.selector(),
+                address: window.map(|w| w.address.clone()),
+                became,
+            });
+        }
+    }
+
+    fn layout_done(&mut self, workspace: &str, why: Option<String>) {
+        self.report.layouts.push(LayoutOutcome {
+            workspace: workspace.to_string(),
+            rebuilt: why.is_none(),
+            why,
+        });
     }
 
     /// The saved workspaces in their order, each with the monitor it is to be
@@ -447,12 +515,15 @@ impl<'a> Executor<'a> {
                 ..
             } => {
                 let call = marked(call, *client);
-                self.spawn(class, workspace, *tiled, *wait_for_previous, &call)
+                self.spawn(*client, class, workspace, *tiled, *wait_for_previous, &call)
             }
             Step::SpawnProfile { name, call, .. } => self.spawn_profile(name, call),
-            Step::LayoutSkipped { workspace, reason } => self.note(format!(
-                "layout: workspace {workspace} not rebuilt: {reason}"
-            )),
+            Step::LayoutSkipped { workspace, reason } => {
+                self.layout_done(workspace, Some(reason.to_string()));
+                self.note(format!(
+                    "layout: workspace {workspace} not rebuilt: {reason}"
+                ))
+            }
             Step::Arrange { workspace, .. } => {
                 self.arrange(workspace);
                 self.fill_screens(workspace);
@@ -621,6 +692,7 @@ impl<'a> Executor<'a> {
 
     fn spawn(
         &mut self,
+        client: usize,
         class: &str,
         workspace: &str,
         tiled: bool,
@@ -655,7 +727,10 @@ impl<'a> Executor<'a> {
                 }
                 self.launched(class, workspace);
             }
-            Err(e) => self.launch_failed(class, &e),
+            Err(e) => {
+                self.failures.insert(client, e.to_string());
+                self.launch_failed(class, &e)
+            }
         }
     }
 
@@ -680,11 +755,28 @@ impl<'a> Executor<'a> {
             let (Step::Regroup { clients, .. } | Step::Arrange { clients, .. }) = step else {
                 continue;
             };
-            if !self.done.contains(&n) && clients.iter().all(|c| self.paired.contains_key(c)) {
-                self.done.insert(n);
-                self.step(step);
+            if self.done.contains(&n) || !clients.iter().all(|c| self.paired.contains_key(c)) {
+                continue;
             }
+            if let Step::Arrange { workspace, .. } = step {
+                if self.passing_through(workspace) {
+                    continue;
+                }
+            }
+            self.done.insert(n);
+            self.step(step);
         }
+    }
+
+    /// Whether a window that just came is tiled on `workspace`, and may be on
+    /// its way to another: not every compositor opens one where it is to be.
+    fn passing_through(&self, workspace: &str) -> bool {
+        self.windows().iter().any(|w| {
+            !w.floating
+                && w.workspace.selector() == workspace
+                && !self.plan.open_before.contains(&w.address)
+                && !self.paired.values().any(|a| *a == w.address)
+        })
     }
 
     /// Tile a workspace the way it was saved, with the windows that came.
@@ -711,6 +803,7 @@ impl<'a> Executor<'a> {
         let alone =
             |t: &Arrangement<String>| t.tiles().len() == 1 && !matches!(t, Arrangement::Columns(_));
         let Some(there) = there.filter(|t| !alone(t)) else {
+            self.layout_done(workspace, Some("its windows are not open".into()));
             return self.note(format!(
                 "layout: workspace {workspace} not rebuilt: its windows are not open"
             ));
@@ -725,7 +818,8 @@ impl<'a> Executor<'a> {
         let result = match self.standing(&there, saved) {
             Err(why) => Err(why),
             Ok(Some(now)) if alike(&there, &now, 0.01) => {
-                return self.detail(|| format!("layout on workspace {workspace} already as saved"))
+                self.layout_done(workspace, None);
+                return self.detail(|| format!("layout on workspace {workspace} already as saved"));
             }
             Ok(_) => {
                 log(format!(
@@ -738,10 +832,12 @@ impl<'a> Executor<'a> {
         match result {
             Ok(()) => {
                 self.report.layouts_rebuilt += 1;
+                self.layout_done(workspace, None);
                 self.note(format!("layout on workspace {workspace} rebuilt{without}"));
             }
             Err(why) => {
                 self.report.layouts_abandoned += 1;
+                self.layout_done(workspace, Some(why.clone()));
                 self.announce(format!(
                     "layout on workspace {workspace} not rebuilt: {why}; its windows are there, \
                      tiled as they came"
@@ -893,6 +989,7 @@ impl<'a> Executor<'a> {
             }
             Err(why) => {
                 self.report.groups_unrestored += 1;
+                self.report.groups_failed += 1;
                 self.announce(Step::group_note(group, classes, &why));
             }
         }
@@ -1007,15 +1104,7 @@ impl<'a> Executor<'a> {
             "paired {} → {} ({how})",
             saved.class, window.address
         ));
-        for tag in &window.tags {
-            // Hyprland adds the `*`.
-            if let Some(mark) = Some(tag.trim_end_matches('*')).filter(|t| t.starts_with(MARK)) {
-                let _ = self.desktop.perform(&Action::Unmark {
-                    window: window.address.clone(),
-                    mark: mark.to_string(),
-                });
-            }
-        }
+        unmark(self.desktop, window);
         let saved = &self.target_there(index, window);
         if needs_placement(saved, window) {
             let calls = placement(saved, &window.address);
@@ -1155,6 +1244,19 @@ fn marked(call: &Action, client: usize) -> Action {
         *mark = Some(format!("{MARK}{client}"));
     }
     call
+}
+
+/// Take our marks off a window that is known now.
+pub fn unmark(desktop: &dyn Compositor, window: &Window) {
+    for tag in &window.tags {
+        // Hyprland adds the `*`.
+        if let Some(mark) = Some(tag.trim_end_matches('*')).filter(|t| t.starts_with(MARK)) {
+            let _ = desktop.perform(&Action::Unmark {
+                window: window.address.clone(),
+                mark: mark.to_string(),
+            });
+        }
+    }
 }
 
 fn is_mark(tag: &str, client: usize) -> bool {

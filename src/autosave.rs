@@ -6,6 +6,7 @@
 //! instead of arriving up to a minute late — while staying idle when nothing
 //! moves.
 
+use crate::awaited::{self, Watched};
 use crate::compositor::{current, Happening};
 use crate::config::Config;
 use crate::hooks::{self, Event};
@@ -181,13 +182,20 @@ pub fn watch(
         Duration::from_secs(config.general.recheck_secs),
         Instant::now(),
     );
+    let mut watched = Watched::default();
+    let mut look = Some(Instant::now());
     loop {
-        let wait = schedule
-            .next()
+        let wait = [schedule.next(), look]
+            .into_iter()
+            .flatten()
+            .min()
             .map(|at| at.saturating_duration_since(Instant::now()));
         if wait != Some(Duration::ZERO) {
             match events.next(wait)? {
-                Happening::Layout => schedule.on_event(Instant::now(), Utc::now()),
+                Happening::Layout => {
+                    schedule.on_event(Instant::now(), Utc::now());
+                    look.get_or_insert(Instant::now() + LOOK_AFTER);
+                }
                 Happening::Outputs if config.monitors.hotplug => {
                     schedule.on_monitors(Instant::now());
                 }
@@ -198,10 +206,47 @@ pub fn watch(
                 }
             }
         }
+        if look.is_some_and(|at| at <= Instant::now()) {
+            look = None;
+            observe(&mut watched);
+        }
         if let Some(due) = schedule.due(Instant::now()) {
+            if due == Due::Settled && config.restore.follow_restarts && follow(&mut watched) {
+                // Moving them back is a change that will settle in its turn.
+                schedule.on_event(Instant::now(), Utc::now());
+                continue;
+            }
             tick(due, &mut schedule, name, sessions_dir, config);
         }
     }
+}
+
+/// How long after a change to look at the windows: once for the many events
+/// that one change is made of.
+const LOOK_AFTER: Duration = Duration::from_millis(150);
+
+/// See which windows came and went, and place those a restore still waits
+/// for.
+fn observe(watched: &mut Watched) {
+    let state = crate::logging::state_dir();
+    // While a restore runs, what comes is its own to place.
+    if crate::runlock::unsettled(&state) {
+        return;
+    }
+    if let Ok(live) = current().windows() {
+        watched.look(&live, Utc::now());
+        awaited::place_late(watched, current(), &live, &state, Utc::now());
+    }
+}
+
+/// Put the windows of a program that restarted itself back. Whether there
+/// were any.
+fn follow(watched: &mut Watched) -> bool {
+    if crate::runlock::unsettled(&crate::logging::state_dir()) {
+        return false;
+    }
+    let live = current().windows().unwrap_or_default();
+    awaited::place_restarted(watched, current(), &live) > 0
 }
 
 /// Save because something is due, and tell the schedule how it went.

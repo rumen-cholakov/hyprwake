@@ -186,7 +186,7 @@ pub enum Axis {
     Vertical,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionClient {
     /// Which window this was, in the compositor run the session names. It
     /// means nothing in any other.
@@ -263,7 +263,7 @@ pub struct Identity {
     pub provider: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LaunchInfo {
     /// argv recovered from /proc, ready to be shell-quoted.
     pub argv: Vec<String>,

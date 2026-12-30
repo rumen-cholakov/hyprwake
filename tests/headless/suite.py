@@ -107,19 +107,40 @@ def wake(*args, ok=True, env=None):
     r = subprocess.run(["hyprwake", *args], capture_output=True, text=True, env={**os.environ, **(env or {})})
     out = r.stdout + r.stderr
     print(f"$ hyprwake {' '.join(args)}\n{out}")
-    assert (r.returncode == 0) == ok, f"hyprwake {args} exited with {r.returncode}"
+    want = ok if type(ok) is int else 0 if ok else 1
+    assert r.returncode == want, f"hyprwake {args} exited with {r.returncode}"
     return out
 
 
-def config(text, general=""):
+def config(text, general="", patience=6):
     os.makedirs("/run/w/config/hyprwake", exist_ok=True)
     with open("/run/w/config/hyprwake/config.toml", "w") as f:
-        f.write("[general]\nsweep_timeout_secs = 6\n" + general + "[launch]\nuse_uwsm = false\n" + text)
+        f.write(f"[general]\nsweep_timeout_secs = {patience}\n" + general + "[launch]\nuse_uwsm = false\n" + text)
 
 
 def stored(name):
     with open(f"/run/w/data/hyprwake/sessions/{name}.json") as f:
         return json.load(f)
+
+
+def rewrite(name, change):
+    """Change a stored session's windows, by class."""
+    session = stored(name)
+    for client in session["clients"]:
+        change(client["class"], client)
+    with open(f"/run/w/data/hyprwake/sessions/{name}.json", "w") as f:
+        json.dump(session, f)
+
+
+def starts_with(cls, argv):
+    return lambda c, client: c == cls and client["launch"].update(argv=argv)
+
+
+def watching():
+    w = subprocess.Popen(["hyprwake", "watch"], stdout=subprocess.DEVNULL)
+    wait("the watcher", lambda: os.path.exists("/run/w/state/hyprwake/watch.pid"))
+    time.sleep(0.3)
+    return w
 
 
 def tree():
@@ -261,17 +282,105 @@ def a_window_that_never_comes():
     config("")
     tree()
     wake("save", "t")
-    path = "/run/w/data/hyprwake/sessions/t.json"
-    saved = stored("t")
-    next(c for c in saved["clients"] if c["class"] == "b")["launch"]["argv"] = ["true"]
-    with open(path, "w") as f:
-        json.dump(saved, f)
+    rewrite("t", starts_with("b", ["true"]))
     close_all()
-    out = wake("restore", "t", "-v")
+    out = wake("restore", "t", "-v", ok=3)
     assert "without b, which did not open" in out, out
     now = shape()
     # a | (c | d): what is left of b's split takes its whole box.
     assert now["a"][2][0] < now["c"][2][0] + now["d"][2][0] + 40 and now["c"][1][1] == now["a"][1][1], now
+
+
+@case
+def what_became_of_each_window():
+    config("", patience=2)
+    launch("here", 1)
+    launch("gone", 2)
+    launch("bad", 2)
+    wake("save", "t")
+    rewrite("t", starts_with("bad", ["true"]))
+    close("gone", "bad")
+    said = json.loads(subprocess.run(["hyprwake", "restore", "t", "--missing-only", "--json"],
+                                     capture_output=True, text=True, check=False).stdout)
+    became = {w["class"]: w["result"] for w in said["windows"]}
+    assert became == {"here": "already-open", "gone": "restored", "bad": "never-appeared"}, said
+    assert not said["complete"] and said["session"] == "t", said
+    address = {w["class"]: w.get("address") for w in said["windows"]}
+    assert address["gone"] == window("gone")["address"] and address["bad"] is None, said
+
+
+@case
+def a_window_that_comes_late():
+    """After the restore gave up on it, and from a process it knows nothing of."""
+    config("", "debounce_ms = 200\n", patience=1)
+    launch("a", 1)
+    launch("b", 4)
+    do(f"hl.dsp.window.float({{ window = 'address:{window('b')['address']}' }})")
+    before = shape()
+    wake("save", "t")
+    w = watching()
+    try:
+        rewrite("t", starts_with("b", ["true"]))
+        close_all()
+        out = wake("restore", "t", ok=3)
+        assert "1 never appeared" in out, out
+        launch("b", 1)
+        wait("b on 4", lambda: window("b")["workspace"]["name"] == "4" and window("b")["floating"])
+        same(before)
+        launch("b2", 1)
+        time.sleep(0.6)
+        assert window("b2")["workspace"]["name"] == "1", shape()
+    finally:
+        w.terminate()
+        w.wait()
+
+
+@case
+def a_program_that_restarts_itself():
+    """One process with three windows ends, and comes back with all of them
+    in one place."""
+    config("", "debounce_ms = 400\n")
+    titles = {"News": "2", "Mail": "3", "Docs": "4"}
+
+    def web(places):
+        server = subprocess.Popen(["foot", "--server=/run/w/foot.sock"], stderr=subprocess.DEVNULL)
+        wait("foot's server", lambda: os.path.exists("/run/w/foot.sock"))
+        for title in titles:
+            subprocess.Popen(["footclient", "-s", "/run/w/foot.sock", "--app-id=web", f"--title={title}", "sleep", "99"])
+        wait("its windows", lambda: len(clients()) == 4)
+        for c in clients():
+            if c["class"] == "web" and places(c["title"]) != "1":
+                do(f"hl.dsp.window.move({{ workspace = '{places(c['title'])}', follow = false, "
+                   f"window = 'address:{c['address']}' }})")
+        return server
+
+    def where():
+        return {c["title"]: c["workspace"]["name"] for c in clients() if c["class"] == "web"}
+
+    launch("other", 1)
+    w = watching()
+    try:
+        server = web(titles.get)
+        assert where() == titles, where()
+        time.sleep(1)
+        server.terminate()
+        server.wait()
+        wait("them to go", lambda: len(clients()) == 1)
+        server = web(lambda _: "1")
+        wait("them to be back", lambda: where() == titles, 5)
+        # Closed one by one and opened again: that was you.
+        for title in titles:
+            address = next(c["address"] for c in clients() if c["title"] == title)
+            do(f"hl.dsp.window.close({{ window = 'address:{address}' }})")
+            time.sleep(1.6)
+        server.terminate()
+        server.wait()
+        web(lambda _: "1")
+        time.sleep(1.5)
+        assert set(where().values()) == {"1"}, where()
+    finally:
+        w.terminate()
+        w.wait()
 
 
 @case
@@ -477,11 +586,9 @@ def another_login_keeps_the_last_one():
 
 @case
 def watcher():
-    config("", "debounce_ms = 200\nsave_drop_window_secs = 3\n")
-    w = subprocess.Popen(["hyprwake", "watch"], stdout=subprocess.DEVNULL)
+    config("", "debounce_ms = 200\nsave_drop_window_secs = 3\nsave_drop_fraction = 0.9\n")
+    w = watching()
     try:
-        wait("the watcher", lambda: os.path.exists("/run/w/state/hyprwake/watch.pid"))
-        time.sleep(0.3)
         for cls in ("a", "b", "c", "d"):
             launch(cls, 1)
 

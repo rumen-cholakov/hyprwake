@@ -1,6 +1,6 @@
 //! `restore`, `undo`, and the contexts: `open`, `close`, `switch`.
 
-use super::{fail, print_json, session_name, sessions};
+use super::{fail, print_json, session_name, sessions, PARTLY};
 use hyprwake::choose::{self, Choice, Reason};
 use hyprwake::compositor::{current, Window};
 use hyprwake::config::Config;
@@ -11,7 +11,7 @@ use hyprwake::restore::{prepare, RestoreOptions, RestoreReport};
 use hyprwake::save::{perform_save, SaveOptions};
 use hyprwake::session::{load_session, parse_max_age, save_session, Session, PRERESTORE, PREVIOUS};
 use hyprwake::text::{ago, count};
-use hyprwake::{context, history, notify, runlock, skip, undo};
+use hyprwake::{awaited, context, crashloop, history, notify, runlock, skip, undo};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -44,8 +44,8 @@ pub struct RestoreArgs {
     /// Print what would happen, dispatch nothing; -v shows each dispatch
     #[arg(short, long)]
     dry_run: bool,
-    /// With --dry-run: print the restore plan as JSON actions
-    #[arg(long, requires = "dry_run")]
+    /// Report as JSON what became of each window; with --dry-run, the plan
+    #[arg(long)]
     json: bool,
     /// Go back to how it was at a time: 17:00, "yesterday 17:00", 2h
     #[arg(long, value_name = "TIME")]
@@ -111,6 +111,7 @@ pub fn restore(args: RestoreArgs, config: &Config, dir: &Path, verbose: bool) ->
         dir,
         reason,
         keep_copy: !args.layout_only,
+        json: args.json,
     };
     if reason.unattended() && !args.dry_run && skip::take(&state) {
         return run.declined("Not restored, as you asked with --skip-next.");
@@ -142,7 +143,7 @@ pub fn restore(args: RestoreArgs, config: &Config, dir: &Path, verbose: bool) ->
     };
     let session = match choice {
         Ok(Choice { session, note }) => {
-            // A plan as JSON is the whole of the output.
+            // JSON is the whole of the output.
             if let Some(note) = note.filter(|_| !args.json) {
                 println!("{note}");
             }
@@ -181,12 +182,6 @@ pub fn restore(args: RestoreArgs, config: &Config, dir: &Path, verbose: bool) ->
         layout_only: args.layout_only,
         saved_topology: args.topology == Topology::Saved,
     };
-    if args.json {
-        return match prepare(&session, current(), config, &opts) {
-            Ok(prepared) => print_json(&prepared.plan, true),
-            Err(e) => fail(e),
-        };
-    }
     run.go(&session, &opts)
 }
 
@@ -197,12 +192,17 @@ struct Run<'a> {
     reason: Reason,
     /// Whether to keep what is restored as [`PRERESTORE`].
     keep_copy: bool,
+    json: bool,
 }
 
 impl Run<'_> {
     /// An unattended restore that does not happen, said where it is seen.
     fn declined(&self, why: &str) -> ExitCode {
-        println!("{why}");
+        if self.json {
+            print_json(&serde_json::json!({ "declined": why }), true);
+        } else {
+            println!("{why}");
+        }
         log(format!("restore ({}): {why}", self.reason.label()));
         if self.reason.unattended() && self.config.restore.notify {
             notify::send("Session not restored", why);
@@ -220,6 +220,7 @@ impl Run<'_> {
     fn go(&self, session: &Session, opts: &RestoreOptions) -> ExitCode {
         if opts.dry_run {
             return match prepare(session, current(), self.config, opts) {
+                Ok(prepared) if self.json => print_json(&prepared.plan, true),
                 Ok(prepared) => {
                     print_dry_run(&prepared.render(opts), opts);
                     ExitCode::SUCCESS
@@ -233,6 +234,11 @@ impl Run<'_> {
             Ok(None) => return fail("another restore is still running."),
             Err(e) => return fail(format!("could not lock out other restores: {e}")),
         };
+        if self.reason.unattended() {
+            if let Err(why) = crashloop::check(&state_dir(), chrono::Utc::now()) {
+                return self.declined(&why);
+            }
+        }
         let vars = [
             ("SESSION", session.name.as_str()),
             ("REASON", self.reason.label()),
@@ -259,14 +265,29 @@ impl Run<'_> {
                 eprintln!("hyprwake: could not keep a copy as '{PRERESTORE}': {e}");
             }
         }
-        let report = prepared.run(current(), self.config, opts);
-        for line in &report.details {
-            println!("{line}");
-        }
+        let mut report = prepared.run(current(), self.config, opts);
+        let awaited = std::mem::take(&mut report.awaited);
+        let late = if opts.layout_only { vec![] } else { awaited };
+        awaited::leave(&state_dir(), current().instance(), late, chrono::Utc::now());
         let (headline, notes) = summary(&report, opts);
-        println!("Restored '{}': {headline}", session.name);
-        for note in &notes {
-            println!("  {note}");
+        if self.json {
+            let outcome = serde_json::json!({
+                "session": session.name,
+                "complete": report.complete(),
+                "summary": headline,
+                "notes": notes,
+                "windows": report.windows,
+                "layouts": report.layouts,
+            });
+            print_json(&outcome, true);
+        } else {
+            for line in &report.details {
+                println!("{line}");
+            }
+            println!("Restored '{}': {headline}", session.name);
+            for note in &notes {
+                println!("  {note}");
+            }
         }
         if self.reason.unattended() && self.config.restore.notify {
             let mut body = vec![headline];
@@ -274,7 +295,11 @@ impl Run<'_> {
             notify::send("Session restored", &body.join("\n"));
         }
         let _ = hooks::run(&self.config.hooks, Event::PostRestore, &vars);
-        ExitCode::SUCCESS
+        if report.complete() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(PARTLY)
+        }
     }
 }
 
@@ -398,6 +423,7 @@ pub fn undo(args: UndoArgs, config: &Config, dir: &Path, verbose: bool) -> ExitC
         dir,
         reason: Reason::Manual,
         keep_copy: false,
+        json: false,
     };
     run.go(
         &session,
@@ -420,6 +446,9 @@ pub struct OpenArgs {
     /// Print what would happen, dispatch nothing
     #[arg(short, long)]
     dry_run: bool,
+    /// Report as JSON what became of each window; with --dry-run, the plan
+    #[arg(long)]
+    json: bool,
 }
 
 pub fn open(args: OpenArgs, config: &Config, dir: &Path, verbose: bool) -> ExitCode {
@@ -437,6 +466,7 @@ pub fn open(args: OpenArgs, config: &Config, dir: &Path, verbose: bool) -> ExitC
         dir,
         reason: Reason::Manual,
         keep_copy: false,
+        json: args.json,
     };
     let opts = RestoreOptions {
         missing_only: true,
@@ -446,7 +476,8 @@ pub fn open(args: OpenArgs, config: &Config, dir: &Path, verbose: bool) -> ExitC
     };
     let is_context = !session.scope.is_empty();
     let code = run.go(&session, &opts);
-    if is_context && !args.dry_run && code == ExitCode::SUCCESS {
+    // Some of it is enough for it to be the one that is open.
+    if is_context && !args.dry_run && code != ExitCode::FAILURE {
         context::set_current(&state_dir(), Some(&args.name));
     }
     code
@@ -604,6 +635,7 @@ pub fn pick(menu: Option<String>, config: &Config, dir: &Path, verbose: bool) ->
             name,
             project: None,
             dry_run: false,
+            json: false,
         },
         config,
         dir,

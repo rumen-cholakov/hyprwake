@@ -246,6 +246,9 @@ fn fail(why: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// The exit code of a restore that brought back some of a session, not all.
+const PARTLY: u8 = 3;
+
 fn print_json(value: &impl serde::Serialize, pretty: bool) -> ExitCode {
     let text = if pretty {
         serde_json::to_string_pretty(value)

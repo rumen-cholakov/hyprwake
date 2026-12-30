@@ -276,6 +276,14 @@ impl Compositor for Sway {
             Action::Fullscreen {
                 maximized: true, ..
             } => Ok(()),
+            // It refuses that for a window in the scratchpad, which floats.
+            Action::Float { window }
+                if tree::windows(&tree()?)
+                    .iter()
+                    .any(|w| w.address == *window && w.floating) =>
+            {
+                Ok(())
+            }
             Action::MoveTo { window, .. } => {
                 let root = tree()?;
                 let stays = tree::windows(&root)
