@@ -83,7 +83,7 @@ stands. "Headless" means tested against a real Hyprland in
 
 | Phase | Item | Status |
 |---|---|---|
-| 1 | Real hardware, then defaults | **Open.** Needs release-gate cases 6 and 7 and reports from real reboots. One finding for the decision: with the default `reading-order`, two tiled windows can come back swapped, because dwindle opens a window on the side the mouse is on. `best-effort` does not have this problem |
+| 1 | Real hardware, then defaults | **Partly.** `layout = "best-effort"` is the default, after seven real reboots with it on in which all 60 launched windows came back. `missing = "remap"` and `groups = "regroup"` are still opt-in. Release-gate cases 6 and 7 are open |
 | 1 | Test harness with a real compositor | **Partly.** `tests/headless/run.sh` runs 15 cases. It is not in CI: it needs a GPU render node, which GitHub's standard runners do not have |
 | 1 | Layouts and groups around windows hyprwake does not launch | Done, headless |
 | 1 | `restore --layout-only` | Done, headless |

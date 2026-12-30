@@ -1279,7 +1279,7 @@ mod tests {
             &tree_session(true),
             &[],
             None,
-            &config(),
+            &with_layout(LayoutMode::ReadingOrder),
             &RestoreOptions::default(),
             false,
         );

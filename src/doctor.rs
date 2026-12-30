@@ -103,7 +103,7 @@ fn layout_check(config: &Config, opts: &crate::layout::LayoutOptions) -> Check {
             return Check::new(
                 "layout",
                 Status::Ok,
-                "reading order; trees are recorded, set [restore] layout = \"best-effort\" to rebuild them",
+                "reading order; trees are recorded, but only layout = \"best-effort\" rebuilds them",
             )
         }
         (_, None) => {
@@ -620,8 +620,9 @@ mod tests {
         use crate::layout::LayoutOptions;
         let mut config: Config = toml::from_str("").unwrap();
         let opts = LayoutOptions::default();
+        config.restore.layout = LayoutMode::ReadingOrder;
         assert_eq!(layout_check(&config, &opts).status, Status::Ok);
-        config.restore.layout = LayoutMode::BestEffort;
+        config.restore.layout = LayoutMode::default();
         let warn = layout_check(&config, &opts);
         assert_eq!(warn.status, Status::Warn);
         assert!(warn.detail.contains("preserve_split"), "{}", warn.detail);

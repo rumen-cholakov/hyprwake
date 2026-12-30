@@ -348,14 +348,14 @@ workspaces, and a different monitor on a familiar port does not inherit them.
 
 Tiling is recorded at every save: for each workspace, the split tree its
 tiled windows were in, read back from where they sit, and how cleanly they
-tiled. Rebuilding it is opt-in:
+tiled. A restore rebuilds it from that:
 
 ```toml
 [restore]
-layout = "reading-order"     # default: launch tiled windows in their saved
-                             # reading order, each after the one before maps
-# layout = "best-effort"     # rebuild each workspace's tree split by split
-                             # where it was read with enough confidence
+layout = "best-effort"       # default: rebuild each workspace's tree split by
+                             # split where it was read with enough confidence
+# layout = "reading-order"   # launch tiled windows in their saved reading
+                             # order, each after the one before maps
 # layout = "strict"          # rebuild every recorded tree, however unsure
 # layout = "off"             # record nothing, wait for nothing
 layout_min_confidence = 0.7
@@ -363,7 +363,9 @@ layout_min_confidence = 0.7
 
 A rebuild launches a workspace's windows one at a time, focusing each to
 split it with `preselect` and setting the ratio with `splitratio`, so it is
-slower than reading order and moves focus while it runs. It needs Hyprland's
+slower than reading order and moves focus while it runs. Reading order is
+faster and leaves focus alone, but Hyprland opens a window on the side the
+mouse is on, so two windows can come back swapped. Rebuilding needs Hyprland's
 dwindle or master layout. With `dwindle:preserve_split` off, Hyprland derives
 every split's direction from its shape, so a rebuilt tree reflows when a
 window is resized — `doctor` warns about it. A workspace is launched in
@@ -437,7 +439,7 @@ table when you list any — and are read into the same providers.
   special one, comes back as separate windows.
 - **Every tiling, every time.** The split tree is inferred from window
   geometry — Hyprland does not expose it — and rebuilt only where it was read
-  cleanly, with `[restore] layout = "best-effort"`, which is not the default.
+  cleanly.
   Workspaces with a fullscreen window or a window group, special workspaces,
   and layouts other than dwindle and master (scrolling, centred master, a
   plugin's) come back in reading order. Floating windows are always exact.

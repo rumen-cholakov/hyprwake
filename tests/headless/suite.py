@@ -143,7 +143,7 @@ def tree():
 
 @case
 def dwindle():
-    config("[restore]\nlayout = 'best-effort'\n")
+    config("")  # rebuilding is the default
     tree()
     before = shape()
     wake("save", "t")
@@ -176,7 +176,7 @@ def layout_only():
 
 @case
 def master():
-    config("[restore]\nlayout = 'best-effort'\n")
+    config("")  # rebuilding is the default
     ctl("eval", "hl.config({ general = { layout = 'master' } })")
     launch("a", 4)
     do("hl.dsp.focus({ workspace = '4' })")
@@ -324,7 +324,7 @@ def watcher():
 def contexts():
     # Not the default layout: that leaves the side a window opens on to
     # wherever the mouse is.
-    config("[restore]\nlayout = 'best-effort'\n")
+    config("")  # rebuilding is the default
     launch("mail", 1)
     launch("x", 5)
     launch("y", 5)

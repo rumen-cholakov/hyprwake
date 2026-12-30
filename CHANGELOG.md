@@ -57,6 +57,11 @@
 
 ### Changed
 
+- **Tiling layouts are rebuilt by default.** `[restore] layout` is now
+  `"best-effort"`. In seven real reboots with it on, all 60 windows
+  hyprwake launched came back. The old default can swap two windows, because
+  Hyprland opens one on the side the mouse is on. It is slower and moves focus while it runs:
+  set `"reading-order"` to keep the old way.
 - **The watcher sleeps when nothing happens.** It used to wake twice a second.
 - **Hyprland is asked over its socket**, not by starting `hyprctl` each time.
 - Late windows are looked for every 100 ms, not every second.

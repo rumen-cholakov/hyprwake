@@ -12,7 +12,7 @@ the development version, and where the rest sits in the
 
 | # | Suggestion | Status |
 |---|---|---|
-| 1 | Recover the tiling order | **Done** (opt-in): `[restore] layout = "best-effort"` replays the saved split tree with `preselect` and an exact `splitratio`, for dwindle and master |
+| 1 | Recover the tiling order | **Done**, and the default: `[restore] layout = "best-effort"` replays the saved split tree with `preselect` and an exact `splitratio`, for dwindle and master |
 | 2 | `restore --layout-only` | **Done**: `restore --layout-only` |
 | 3 | `.desktop` fallback, Flatpak, AppImage | **Done**: `.desktop` files, Flatpak, AppImage and Nix wrappers |
 | 4 | Monitor hotplug and display profiles | **Done** (opt-in): `[monitors] hotplug` and `[[monitors.profiles]]`, beside matching by identity and `missing = "remap"` |

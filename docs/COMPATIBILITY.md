@@ -8,6 +8,7 @@ to their evidence.
 
 | Omarchy | Hyprland | Architecture | Terminal | Browser | Monitor setup | Result | Evidence |
 |---|---|---|---|---|---|---|---|
+| 4.5.0 | 0.56.2 | x86_64 | foot | Google Chrome | Laptop panel only | 27 and 28 December 2026: 15 and 13 windows launched on 7 workspaces, layouts rebuilt; none failed, none missing | Maintainer's own machine, from `hyprwake.log` |
 
 ## Automated coverage
 

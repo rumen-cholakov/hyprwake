@@ -164,10 +164,10 @@ pub enum LayoutMode {
     /// Tiled windows launched in their saved reading order, each waiting
     /// for the one before it on its workspace — the 0.1.x restore, with the
     /// later tiled-order fix.
-    #[default]
     ReadingOrder,
     /// Replay the saved split tree wherever capture was confident enough,
     /// and reading order elsewhere.
+    #[default]
     BestEffort,
     /// Replay every saved tree, however low its confidence. For debugging
     /// inference.
