@@ -27,9 +27,13 @@ fn numbers(version: &str) -> (u32, u32) {
     (next(), next())
 }
 
+pub fn at_least(version: &str, least: (u32, u32)) -> bool {
+    numbers(version) >= least
+}
+
 /// The Lua dispatcher syntax, which every restore call uses, came with 0.55.
 fn version_check(version: &str) -> Check {
-    if numbers(version) >= (0, 55) {
+    if at_least(version, (0, 55)) {
         return Check::new("hyprland", Status::Ok, version);
     }
     Check::new(

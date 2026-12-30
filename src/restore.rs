@@ -402,6 +402,7 @@ impl<'a> Executor<'a> {
                 self.straighten();
             }
         }
+        self.fill_again();
         self.conclude();
         self.report
     }
@@ -525,7 +526,7 @@ impl<'a> Executor<'a> {
                 ))
             }
             Step::Arrange { workspace, .. } => {
-                self.arrange(workspace);
+                self.arrange(workspace, false);
                 self.fill_screens(workspace);
             }
             Step::Regroup {
@@ -758,13 +759,16 @@ impl<'a> Executor<'a> {
             if self.done.contains(&n) || !clients.iter().all(|c| self.paired.contains_key(c)) {
                 continue;
             }
-            if let Step::Arrange { workspace, .. } = step {
-                if self.passing_through(workspace) {
-                    continue;
+            match step {
+                Step::Arrange { workspace, .. } => {
+                    if self.passing_through(workspace) || !self.arrange(workspace, true) {
+                        continue;
+                    }
+                    self.fill_screens(workspace);
                 }
+                _ => self.step(step),
             }
             self.done.insert(n);
-            self.step(step);
         }
     }
 
@@ -780,17 +784,19 @@ impl<'a> Executor<'a> {
     }
 
     /// Tile a workspace the way it was saved, with the windows that came.
-    fn arrange(&mut self, workspace: &str) {
+    /// `false` when it is too `early` for that: a window that came up there is
+    /// still to be sent elsewhere.
+    fn arrange(&mut self, workspace: &str, early: bool) -> bool {
         let Some(saved) = self
             .session
             .workspaces
             .iter()
             .find(|w| w.workspace.selector() == workspace)
         else {
-            return;
+            return true;
         };
         let Some(wanted) = layout::saved(saved) else {
-            return;
+            return true;
         };
         let mut absent: Vec<&str> = Vec::new();
         let there = wanted.keep(|tile| match self.stand_in(*tile) {
@@ -804,9 +810,10 @@ impl<'a> Executor<'a> {
             |t: &Arrangement<String>| t.tiles().len() == 1 && !matches!(t, Arrangement::Columns(_));
         let Some(there) = there.filter(|t| !alone(t)) else {
             self.layout_done(workspace, Some("its windows are not open".into()));
-            return self.note(format!(
+            self.note(format!(
                 "layout: workspace {workspace} not rebuilt: its windows are not open"
             ));
+            return true;
         };
         let without = if absent.is_empty() {
             String::new()
@@ -819,7 +826,8 @@ impl<'a> Executor<'a> {
             Err(why) => Err(why),
             Ok(Some(now)) if alike(&there, &now, 0.01) => {
                 self.layout_done(workspace, None);
-                return self.detail(|| format!("layout on workspace {workspace} already as saved"));
+                self.detail(|| format!("layout on workspace {workspace} already as saved"));
+                return true;
             }
             Ok(_) => {
                 log(format!(
@@ -835,6 +843,7 @@ impl<'a> Executor<'a> {
                 self.layout_done(workspace, None);
                 self.note(format!("layout on workspace {workspace} rebuilt{without}"));
             }
+            Err(_) if early && self.passing_through(workspace) => return false,
             Err(why) => {
                 self.report.layouts_abandoned += 1;
                 self.layout_done(workspace, Some(why.clone()));
@@ -844,6 +853,7 @@ impl<'a> Executor<'a> {
                 ));
             }
         }
+        true
     }
 
     /// Ask for an arrangement and look whether that is what came of it: once
@@ -947,6 +957,40 @@ impl<'a> Executor<'a> {
         for (_, call) in now {
             if let Err(e) = self.desktop.perform(&call) {
                 self.note(format!("FAIL fullscreen on workspace {workspace}: {e}"));
+            }
+        }
+    }
+
+    /// Focusing a monitor focuses the window last used on it, and from
+    /// Hyprland 0.57 on that ends the fullscreen of one above it.
+    fn fill_again(&mut self) {
+        if !self.report.focus_restored {
+            return;
+        }
+        let live = self.windows();
+        let shrunk: Vec<Action> = self
+            .paired
+            .iter()
+            .filter(|(client, address)| {
+                self.session.clients[**client].fullscreen > 0
+                    && live
+                        .iter()
+                        .any(|w| w.address == **address && w.fullscreen == 0)
+            })
+            .flat_map(|(client, address)| placement(&self.target(*client), address))
+            .filter(|call| matches!(call, Action::Fullscreen { .. }))
+            .collect();
+        if shrunk.is_empty() {
+            return;
+        }
+        for call in &shrunk {
+            if let Err(e) = self.desktop.perform(call) {
+                self.note(format!("FAIL fullscreen: {e}"));
+            }
+        }
+        if let Some(Step::FocusWindow { client }) = self.plan.steps.last() {
+            if let Some(address) = self.paired.get(client).cloned() {
+                self.focus(&Action::FocusWindow(address));
             }
         }
     }
@@ -2781,6 +2825,24 @@ profile_workspaces = { "Profile 1" = "3" }
         b.focus_history_id = 0;
         let session = session_of(vec![a, b]);
         assert_eq!(session.focused_client(), Some(1));
+    }
+
+    #[test]
+    fn on_an_empty_workspace_nothing_had_the_focus() {
+        let monitor = |workspace: i32| {
+            serde_json::from_value(serde_json::json!({
+                "name": "eDP-1", "width": 1920, "height": 1080, "focused": true,
+                "active_workspace": { "id": workspace, "name": workspace.to_string() },
+            }))
+            .unwrap()
+        };
+        let mut last_used = saved("foot", (1, "1"));
+        last_used.focus_history_id = 0;
+        let mut session = session_of(vec![last_used]);
+        session.monitors = vec![monitor(2)];
+        assert_eq!(session.focused_client(), None);
+        session.monitors = vec![monitor(1)];
+        assert_eq!(session.focused_client(), Some(0));
     }
 
     #[test]

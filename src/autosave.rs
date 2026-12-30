@@ -167,6 +167,7 @@ pub fn watch(
         other => std::io::Error::new(std::io::ErrorKind::AddrInUse, other.to_string()),
     })?;
 
+    crate::storage::clear_leftovers(sessions_dir);
     let mut events = current().events()?;
     log(format!("watch: following {}", current().name()));
     // Announced only once the lock is held and the socket is open, so the

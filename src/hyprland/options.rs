@@ -50,6 +50,7 @@ pub fn read(wire: &dyn Wire) -> LayoutOptions {
             .unwrap_or(d.split_width_multiplier),
         master_orientation: text(next(), d.master_orientation),
         scrolling_direction: text(next(), d.scrolling_direction),
+        scrolling_edge_gaps: false,
         outer: next().as_ref().and_then(option_sides).unwrap_or(d.outer),
         border: border.round() as i32,
         group_bar: 0,

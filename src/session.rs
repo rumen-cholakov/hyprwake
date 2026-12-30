@@ -298,15 +298,25 @@ pub struct BrowserProfile {
 impl Session {
     /// The window that had focus, as an index into `clients`.
     ///
-    /// Hyprland numbers focus history from the focused window outward, so
-    /// the lowest id was the one in use.
+    /// Focus history is numbered from the focused window outward, so the
+    /// lowest id was the one in use, unless it was out of sight: then you
+    /// were on an empty workspace.
     pub fn focused_client(&self) -> Option<usize> {
-        self.clients
+        let last = self
+            .clients
             .iter()
             .enumerate()
             .filter(|(_, c)| c.focus_history_id >= 0)
-            .min_by_key(|(_, c)| c.focus_history_id)
-            .map(|(i, _)| i)
+            .min_by_key(|(_, c)| c.focus_history_id)?;
+        let mut shown = self
+            .monitors
+            .iter()
+            .filter_map(|m| m.active_workspace.as_ref())
+            .peekable();
+        let in_view = shown.peek().is_none()
+            || last.1.workspace.is_special()
+            || shown.any(|w| w.same(&last.1.workspace));
+        in_view.then_some(last.0)
     }
 
     pub fn spawn_count(&self) -> usize {

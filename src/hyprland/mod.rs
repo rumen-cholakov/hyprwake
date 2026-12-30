@@ -16,7 +16,7 @@ pub mod options;
 use crate::compositor::{Action, Compositor, CompositorError, Events, Float, Output, Window};
 use crate::config::Config;
 use crate::doctor::Check;
-use crate::layout::Tiling;
+use crate::layout::{LayoutOptions, Tiling};
 use crate::lua::{lua_long_str, lua_str};
 use crate::workspace::WorkspaceRef;
 use serde::{Deserialize, Serialize};
@@ -350,7 +350,11 @@ impl Compositor for Hyprland {
     }
 
     fn tiling(&self) -> Tiling {
-        Tiling::Inferred(options::read(self))
+        let version = self.version().unwrap_or_default();
+        Tiling::Inferred(LayoutOptions {
+            scrolling_edge_gaps: checks::at_least(&version, (0, 57)),
+            ..options::read(self)
+        })
     }
 
     fn perform(&self, action: &Action) -> Result<(), CompositorError> {
@@ -422,6 +426,7 @@ pub mod mock {
                     height: 1080,
                     transform: 0,
                     active_workspace: Some(WorkspaceRef::new(1, "1")),
+                    special: None,
                     focused: true,
                     make: "Sharp Corporation".to_string(),
                     model: "0x149A".to_string(),

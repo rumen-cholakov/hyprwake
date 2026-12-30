@@ -237,6 +237,7 @@ impl Desk {
                     height,
                     transform: turned,
                     active_workspace: active.map(|s| self.called(s, known)),
+                    special: None,
                     focused: active.is_some_and(|s| s.is_focused),
                     make: said(&screen.make),
                     model: said(&screen.model),

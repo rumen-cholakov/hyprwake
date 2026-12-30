@@ -93,6 +93,8 @@
         "hl.dsp.focus({ workspace = '1' })",
         "hl.dsp.focus({ monitor = 'HDMI-A-1' })",
         "hl.dsp.focus({ workspace = '10' })",
+        "hl.dsp.focus({ window = 'address:0xb' })",
+        "hl.dsp.window.fullscreen({ mode = 'fullscreen', action = 'set', window = 'address:0xe' })",
         "hl.dsp.focus({ window = 'address:0xb' })"
       ],
       "failed": 0,
@@ -184,6 +186,8 @@
         "hl.dsp.focus({ workspace = '1' })",
         "hl.dsp.focus({ monitor = 'HDMI-A-1' })",
         "hl.dsp.focus({ workspace = '10' })",
+        "hl.dsp.focus({ window = 'address:0xb' })",
+        "hl.dsp.window.fullscreen({ mode = 'fullscreen', action = 'set', window = 'address:0xe' })",
         "hl.dsp.focus({ window = 'address:0xb' })"
       ],
       "failed": 0,

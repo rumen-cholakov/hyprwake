@@ -128,6 +128,9 @@ pub struct LayoutOptions {
     pub master_orientation: String,
     /// Which way a scrolling workspace runs.
     pub scrolling_direction: String,
+    /// Whether the first and last column have an inner gap at the edge of
+    /// the screen as well, as from Hyprland 0.57 on.
+    pub scrolling_edge_gaps: bool,
     /// Space between the tiled windows and the edge of the usable screen:
     /// top, right, bottom, left.
     pub outer: [i32; 4],
@@ -148,6 +151,7 @@ impl Default for LayoutOptions {
             split_width_multiplier: 1.0,
             master_orientation: "left".to_string(),
             scrolling_direction: "right".to_string(),
+            scrolling_edge_gaps: false,
             outer: [20; 4],
             border: 1,
             group_bar: 21,
@@ -285,7 +289,8 @@ pub fn infer_columns(
             .enumerate()
             .map(|(n, mut column)| {
                 column.sort_by_key(|(_, r)| r.y);
-                let neighbours = i32::from(n > 0) + i32::from(n < last);
+                let gap_at = |inside: bool| i32::from(inside || opts.scrolling_edge_gaps);
+                let neighbours = gap_at(n > 0) + gap_at(n < last);
                 let box_width = column[0].1.w + 2 * opts.border + inner * neighbours;
                 let share = box_width as f32 / width.max(1) as f32;
                 LayoutColumn {
@@ -1111,6 +1116,39 @@ pub(crate) mod tests {
             }
             assert!(got.confidence > 0.99, "case {case}: {got:?}");
             assert_eq!(leaves(&got.tree).len(), n);
+        }
+    }
+
+    #[test]
+    fn columns_have_the_widths_they_were_given_with_gaps_at_the_edges_too() {
+        // Hyprland 0.57: 1880 usable, a border of 1, gaps of 5 on both sides.
+        let on = |shares: &[f32], edge_gaps: bool| {
+            let mut x = 0.0;
+            let mut windows = Vec::new();
+            for (n, share) in shares.iter().enumerate() {
+                let width = share * 1880.0;
+                let left = if n == 0 && !edge_gaps { 1.0 } else { 6.0 };
+                let right = if n + 1 == shares.len() && !edge_gaps {
+                    1.0
+                } else {
+                    6.0
+                };
+                let (at, w) = (x + left, width - left - right);
+                windows.push((n, Rect::new([at as i32, 0], [w as i32, 900])));
+                x += width;
+            }
+            let o = LayoutOptions {
+                gap: 12,
+                border: 1,
+                scrolling_edge_gaps: edge_gaps,
+                ..opts()
+            };
+            let columns = infer_columns(&windows, 1880, &o).unwrap();
+            columns.iter().map(|c| c.width).collect::<Vec<_>>()
+        };
+        for edge_gaps in [false, true] {
+            assert_eq!(on(&[0.3, 0.7, 0.5, 1.0], edge_gaps), [0.3, 0.7, 0.5, 1.0]);
+            assert_eq!(on(&[1.0], edge_gaps), [1.0]);
         }
     }
 

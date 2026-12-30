@@ -176,10 +176,15 @@ pub fn plan(
                 .values()
                 .chain(session.monitors.iter().map(|m| &m.name))
                 .map(move |saved| {
-                    let record = session.monitors.iter().find(|m| &m.name == saved);
                     (
                         saved.as_str(),
-                        topology::place(saved, record, live, &config.monitors, by_identity),
+                        topology::place(
+                            saved,
+                            &session.monitors,
+                            live,
+                            &config.monitors,
+                            by_identity,
+                        ),
                     )
                 })
         })
@@ -1006,6 +1011,7 @@ mod tests {
                 height: 1080,
                 transform: 0,
                 active_workspace: None,
+                special: None,
                 focused: i == 0,
                 make: String::new(),
                 model: String::new(),

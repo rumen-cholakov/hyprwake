@@ -129,8 +129,7 @@ fn put_back(desktop: &dyn Compositor, session: &Session, live: &[Output]) -> usi
         .collect();
     let mut moved = 0;
     for (workspace, saved) in workspace_monitors(session) {
-        let record = session.monitors.iter().find(|m| m.name == saved);
-        let target = topology::identify(&saved, record, live).map(|(m, _)| m);
+        let target = topology::identify(&saved, &session.monitors, live).map(|(m, _)| m);
         let (Some(target), Some(current)) = (target, on.get(&workspace)) else {
             continue;
         };

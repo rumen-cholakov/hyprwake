@@ -409,6 +409,7 @@ impl OutputReply {
             height: mode.height,
             transform: turned(self.transform.as_deref().unwrap_or_default()),
             active_workspace: self.current_workspace.map(workspace),
+            special: None,
             focused: self.focused,
             make: known(self.make),
             model: known(self.model),

@@ -99,19 +99,19 @@ impl<'a> Placement<'a> {
 
 /// Decide where `saved`'s workspaces go.
 ///
-/// `record` is the snapshot's description of that monitor, when it has one.
+/// `recorded` is the snapshot's description of its monitors.
 /// `by_identity` switches from connector matching to the identity ladder; it
 /// is on for every `missing` strategy but the default, and for
 /// `--topology saved`.
 pub fn place<'a>(
     saved: &str,
-    record: Option<&Monitor>,
+    recorded: &[Monitor],
     live: &'a [Output],
     config: &MonitorConfig,
     by_identity: bool,
 ) -> Placement<'a> {
     let found = if by_identity {
-        identify(saved, record, live)
+        identify(saved, recorded, live)
     } else {
         live.iter()
             .find(|l| l.name == saved)
@@ -140,7 +140,7 @@ pub fn place<'a>(
             None => Placement::Missing,
         },
         MissingMonitor::Remap => {
-            let nearest = match record {
+            let nearest = match recorded.iter().find(|m| m.name == saved) {
                 Some(r) => nearest(r, live),
                 None => focused(live),
             };
@@ -155,30 +155,49 @@ pub fn place<'a>(
     }
 }
 
-/// The attached monitor that is the same display as `saved`, if any.
+/// The attached monitor that is the same display as `saved`, one of those
+/// `recorded` in the session, if any.
 ///
-/// Serial first — unique when present, though built-in panels often report
-/// none. Then make and model, when exactly one attached monitor has them. Then
-/// the connector, unless the panel there is visibly a different one: dock B's
-/// `DP-1` is not dock A's. Then resolution, when exactly one monitor has it.
+/// Serial first, though built-in panels often report none and cheap ones all
+/// the same. Then make and model. Either counts only as far as it tells
+/// monitors apart: of several alike, the one on its old port, or the only one
+/// that is not where another of them was. Then the connector, unless the panel
+/// there is visibly a different one: dock B's `DP-1` is not dock A's. Then
+/// resolution, when exactly one monitor has it.
 pub fn identify<'a>(
     saved: &str,
-    record: Option<&Monitor>,
+    recorded: &[Monitor],
     live: &'a [Output],
 ) -> Option<(&'a Output, MonitorMatch)> {
+    let record = recorded.iter().find(|m| m.name == saved);
     if let Some(r) = record {
+        let only = |same: &dyn Fn(&str, &str, &str) -> bool| {
+            let alike: Vec<&Output> = live
+                .iter()
+                .filter(|l| same(&l.make, &l.model, &l.serial))
+                .collect();
+            let elsewhere = |l: &&&Output| {
+                let mut others = recorded.iter().filter(|m| m.name != saved);
+                !others.any(|m| m.name == l.name && same(&m.make, &m.model, &m.serial))
+            };
+            let mut free = alike.iter().filter(elsewhere);
+            alike
+                .iter()
+                .find(|l| l.name == saved)
+                .or_else(|| free.next().filter(|_| free.next().is_none()))
+                .copied()
+        };
+        let by_model = |make: &str, model: &str| make == r.make && model == r.model;
         if !r.serial.is_empty() {
-            if let Some(l) = live.iter().find(|l| l.serial == r.serial) {
+            if let Some(l) =
+                only(&|make, model, serial| serial == r.serial && by_model(make, model))
+            {
                 return Some((l, MonitorMatch::Serial));
             }
         }
         if !r.make.is_empty() && !r.model.is_empty() {
-            let same: Vec<&Output> = live
-                .iter()
-                .filter(|l| l.make == r.make && l.model == r.model)
-                .collect();
-            if same.len() == 1 {
-                return Some((same[0], MonitorMatch::MakeModel));
+            if let Some(l) = only(&|make, model, _| by_model(make, model)) {
+                return Some((l, MonitorMatch::MakeModel));
             }
         }
     }
@@ -204,7 +223,7 @@ pub fn identify<'a>(
 pub fn absent(session_monitors: &[Monitor], live: &[Output]) -> Vec<String> {
     session_monitors
         .iter()
-        .filter(|m| identify(&m.name, Some(m), live).is_none())
+        .filter(|m| identify(&m.name, session_monitors, live).is_none())
         .map(|m| m.name.clone())
         .collect()
 }
@@ -315,21 +334,48 @@ pub(crate) mod tests {
     #[test]
     fn the_same_display_on_another_port_is_found_by_serial() {
         let live = monitors("docked-elsewhere");
-        let (m, how) = identify("DP-1", Some(&dell()), &live).unwrap();
+        let (m, how) = identify("DP-1", &[dell()], &live).unwrap();
         assert_eq!((m.name.as_str(), how), ("DP-2", MonitorMatch::Serial));
     }
 
     #[test]
     fn a_panel_without_a_serial_is_found_by_make_and_model() {
         let live = monitors("docked");
-        let (m, how) = identify("eDP-1", Some(&panel()), &live).unwrap();
+        let (m, how) = identify("eDP-1", &[panel()], &live).unwrap();
         assert_eq!((m.name.as_str(), how), ("eDP-1", MonitorMatch::MakeModel));
+    }
+
+    #[test]
+    fn monitors_that_share_a_serial_are_told_apart_by_their_ports() {
+        let twin = |port: &str| {
+            let mut m = monitors("docked")[1].clone();
+            m.name = port.into();
+            m
+        };
+        let live = [twin("DP-1"), twin("DP-2")];
+        let recorded = live.each_ref().map(saved);
+        let found = |name: &str, live: &[Output]| {
+            identify(name, &recorded, live).map(|(m, _)| m.name.clone())
+        };
+        assert_eq!(found("DP-1", &live).unwrap(), "DP-1");
+        assert_eq!(found("DP-2", &live).unwrap(), "DP-2");
+        // One of them moved to another port: it is the one that is left.
+        let moved = [twin("DP-1"), twin("DP-3")];
+        assert_eq!(found("DP-2", &moved).unwrap(), "DP-3");
+        // Both did: nobody knows which is which.
+        assert_eq!(found("DP-2", &[twin("DP-4"), twin("DP-3")]), None);
+        // One is gone: the other does not stand for it.
+        assert_eq!(found("DP-1", &live[..1]).unwrap(), "DP-1");
+        assert_ne!(
+            identify("DP-2", &recorded, &live[..1]).map(|(_, how)| how),
+            Some(MonitorMatch::Serial)
+        );
     }
 
     #[test]
     fn a_different_panel_on_the_same_connector_is_not_the_same_monitor() {
         let live = monitors("other-dock");
-        let (m, how) = identify("DP-1", Some(&dell()), &live).unwrap();
+        let (m, how) = identify("DP-1", &[dell()], &live).unwrap();
         assert_eq!(m.name, "DP-1");
         assert_eq!(
             how,
@@ -346,20 +392,14 @@ pub(crate) mod tests {
         old.model.clear();
         old.serial.clear();
         let live = monitors("other-dock");
-        let (m, how) = identify("DP-1", Some(&old), &live).unwrap();
+        let (m, how) = identify("DP-1", &[old], &live).unwrap();
         assert_eq!((m.name.as_str(), how), ("DP-1", MonitorMatch::Name));
     }
 
     #[test]
     fn by_default_only_the_connector_counts() {
         let live = monitors("docked-elsewhere");
-        let p = place(
-            "DP-1",
-            Some(&dell()),
-            &live,
-            &MonitorConfig::default(),
-            false,
-        );
+        let p = place("DP-1", &[dell()], &live, &MonitorConfig::default(), false);
         assert!(
             matches!(p, Placement::Missing),
             "0.1.x did not follow the Dell to DP-2"
@@ -374,7 +414,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let live = monitors("laptop");
-        let p = place("DP-1", Some(&dell()), &live, &config, false);
+        let p = place("DP-1", &[dell()], &live, &config, false);
         let Placement::Instead { live, why } = p else {
             panic!("{p:?}");
         };
@@ -393,7 +433,7 @@ pub(crate) mod tests {
                 missing,
                 ..Default::default()
             };
-            let p = place("DP-1", Some(&dell()), &live, &config, true);
+            let p = place("DP-1", &[dell()], &live, &config, true);
             let Placement::Instead { live, why: got } = p else {
                 panic!("{p:?}");
             };
@@ -415,11 +455,12 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let mut gone = dell();
+        gone.name = "DP-9".into();
         gone.serial = "not-here".into();
         gone.make = "Nobody".into();
         gone.width = 3840;
         gone.height = 2160;
-        let p = place("DP-9", Some(&gone), &live, &config, true);
+        let p = place("DP-9", &[gone], &live, &config, true);
         assert_eq!(p.live().unwrap().name, "eDP-1");
     }
 

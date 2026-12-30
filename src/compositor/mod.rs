@@ -81,6 +81,10 @@ pub struct Output {
     pub transform: u32,
     #[serde(default, rename = "activeWorkspace")]
     pub active_workspace: Option<WorkspaceRef>,
+    /// The special workspace shown over it: one without a name for none, and
+    /// `None` where the compositor does not say.
+    #[serde(default, rename = "specialWorkspace")]
+    pub special: Option<WorkspaceRef>,
     #[serde(default)]
     pub focused: bool,
     /// Panel identity, for recognising the same display on a different port.

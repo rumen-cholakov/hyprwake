@@ -11,6 +11,7 @@ use crate::provider::{CommandConfig, ProviderSet, ProviderSpec, Resolution};
 use crate::session::{
     self, BrowserProfile, Identity, LaunchInfo, Monitor, Session, SessionClient, Workspace,
 };
+use crate::workspace::WorkspaceRef;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 
@@ -30,15 +31,30 @@ const PROCESS_SEARCH_DEPTH: usize = 5;
 /// A session lookup runs on every save; it must not stall one.
 const ID_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Hyprland 0.57 goes on listing a scratchpad window as the focused one after
+/// the scratchpad is closed. Focusing it at the restore would open that.
+fn hidden_have_no_focus(windows: &mut [Window], monitors: &[Output]) {
+    let shown: Vec<&WorkspaceRef> = monitors.iter().filter_map(|m| m.special.as_ref()).collect();
+    if shown.is_empty() {
+        return;
+    }
+    for window in windows.iter_mut().filter(|w| w.workspace.is_special()) {
+        if !shown.iter().any(|s| s.same(&window.workspace)) {
+            window.focus_history_id = -1;
+        }
+    }
+}
+
 pub fn capture_session(
     name: &str,
     desktop: &dyn Compositor,
     process: &dyn ProcessInfoProvider,
     config: &Config,
 ) -> Result<Session, CaptureError> {
-    let raw_clients = desktop.windows()?;
+    let mut raw_clients = desktop.windows()?;
     let layout = (config.restore.layout != LayoutMode::Off).then(|| desktop.tiling());
     let raw_monitors = desktop.outputs().unwrap_or_default();
+    hidden_have_no_focus(&mut raw_clients, &raw_monitors);
     let version = desktop.version().unwrap_or_else(|_| "unknown".to_string());
 
     let monitor_names: HashMap<i32, String> = raw_monitors
@@ -636,6 +652,23 @@ mod tests {
 
     fn config() -> Config {
         toml::from_str("").unwrap()
+    }
+
+    #[test]
+    fn a_closed_scratchpad_does_not_keep_the_focus() {
+        let output = |special: Option<&str>| Output {
+            special: special.map(|name| WorkspaceRef::new(0, name)),
+            ..serde_json::from_str(r#"{"id":0,"name":"A","width":1,"height":1}"#).unwrap()
+        };
+        let focus = |special: Option<&str>| {
+            let mut windows = vec![client("foot", 1), client("kitty", 2)];
+            windows[0].workspace = WorkspaceRef::new(-98, "special:magic");
+            hidden_have_no_focus(&mut windows, &[output(special)]);
+            [0, 1].map(|n| windows[n].focus_history_id)
+        };
+        assert_eq!(focus(Some("")), [-1, 0], "closed");
+        assert_eq!(focus(Some("special:magic")), [0, 0], "open");
+        assert_eq!(focus(None), [0, 0], "nobody says");
     }
 
     #[test]
