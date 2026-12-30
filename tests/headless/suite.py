@@ -1,0 +1,463 @@
+"""Cases run inside the box, each against a Hyprland of its own.
+
+A case arranges real windows, has hyprwake save and restore them, and judges
+the result by what Hyprland reports, not by what hyprwake says it did.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+CASES = {}
+
+
+def case(f):
+    CASES[f.__name__] = f
+    return f
+
+
+# ── Hyprland ──
+
+def ctl(*args):
+    return subprocess.run(["hyprctl", *args], capture_output=True, text=True).stdout.strip()
+
+
+def do(call):
+    reply = ctl("dispatch", call)
+    assert reply == "ok", f"{call}: {reply}"
+
+
+def ask(what):
+    for _ in range(20):
+        try:
+            return json.loads(ctl("-j", what))
+        except ValueError:  # hyprctl gave up on a busy compositor
+            time.sleep(0.05)
+    raise AssertionError(f"hyprctl {what} gives no answer")
+
+
+def clients():
+    return [c for c in ask("clients") if c["mapped"]]
+
+
+def window(cls):
+    return next((c for c in clients() if c["class"] == cls), None)
+
+
+def wait(what, test, seconds=10):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        found = test()
+        if found:
+            return found
+        time.sleep(0.03)
+    raise AssertionError(f"timed out waiting for {what}: {shape()}")
+
+
+def launch(cls, ws, rules=""):
+    do(f"hl.dsp.exec_cmd([[foot --app-id={cls}]], {{ workspace = '{ws} silent'{rules} }})")
+    return wait(cls, lambda: window(cls))
+
+
+def focus(cls):
+    do(f"hl.dsp.focus({{ window = 'address:{window(cls)['address']}' }})")
+
+
+def send(cls, ws):
+    do(f"hl.dsp.window.move({{ workspace = '{ws}', follow = false, window = 'address:{window(cls)['address']}' }})")
+
+
+def close(*names):
+    for cls in names:
+        do(f"hl.dsp.window.close({{ window = 'address:{window(cls)['address']}' }})")
+    for cls in names:
+        wait(f"{cls} to close", lambda: window(cls) is None)
+
+
+def close_all():
+    close(*[c["class"] for c in clients()])
+
+
+def shape():
+    """Everything a restore is supposed to bring back."""
+    return {
+        c["class"]: (c["workspace"]["name"], tuple(c["at"]), tuple(c["size"]), c["floating"], c["monitor"])
+        for c in clients()
+    }
+
+
+def same(before, slack=2):
+    now = shape()
+    assert now.keys() == before.keys(), f"windows differ:\n  was {before}\n  now {now}"
+    for cls, (ws, at, size, floating, monitor) in before.items():
+        got = now[cls]
+        near = all(abs(a - b) <= slack for a, b in zip(at + size, got[1] + got[2]))
+        assert got[0] == ws and near and got[3:] == (floating, monitor), f"{cls}:\n  was {before[cls]}\n  now {got}"
+
+
+def second_monitor():
+    ctl("output", "create", "headless", "SIDE")
+    wait("SIDE", lambda: any(m["name"] == "SIDE" for m in ask("monitors")))
+
+
+# ── hyprwake ──
+
+def wake(*args, ok=True, env=None):
+    r = subprocess.run(["hyprwake", *args], capture_output=True, text=True, env={**os.environ, **(env or {})})
+    out = r.stdout + r.stderr
+    print(f"$ hyprwake {' '.join(args)}\n{out}")
+    assert (r.returncode == 0) == ok, f"hyprwake {args} exited with {r.returncode}"
+    return out
+
+
+def config(text, general=""):
+    os.makedirs("/run/w/config/hyprwake", exist_ok=True)
+    with open("/run/w/config/hyprwake/config.toml", "w") as f:
+        f.write("[general]\nsweep_timeout_secs = 6\n" + general + "[launch]\nuse_uwsm = false\n" + text)
+
+
+def stored(name):
+    with open(f"/run/w/data/hyprwake/sessions/{name}.json") as f:
+        return json.load(f)
+
+
+def tree():
+    """a | (b over (c | d)), with uneven splits."""
+    launch("a", 3)
+    do("hl.dsp.focus({ workspace = '3' })")
+    launch("b", 3)
+    focus("a")
+    do("hl.dsp.layout('splitratio 0.6 exact')")
+    focus("b")
+    do("hl.dsp.layout('preselect d')")
+    launch("c", 3)
+    focus("c")
+    do("hl.dsp.layout('preselect r')")
+    launch("d", 3)
+    focus("b")
+    do("hl.dsp.layout('splitratio 1.3 exact')")
+
+
+# ── cases ──
+
+@case
+def dwindle():
+    config("[restore]\nlayout = 'best-effort'\n")
+    tree()
+    before = shape()
+    wake("save", "t")
+    close_all()
+    wake("restore", "t")
+    same(before)
+
+
+@case
+def layout_only():
+    config("")
+    tree()
+    launch("f", 2, ", float = true, move = {200, 120}, size = {640, 400}")
+    before, addresses = shape(), {c["class"]: c["address"] for c in clients()}
+    wake("save", "t")
+    # Scramble: other workspaces, another order, floating and not.
+    for cls, ws in (("b", 5), ("d", 6), ("a", 5), ("f", 3)):
+        send(cls, ws)
+    do(f"hl.dsp.window.float({{ action = 'off', window = 'address:{addresses['f']}' }})")
+    do(f"hl.dsp.window.float({{ action = 'on', window = 'address:{addresses['c']}' }})")
+    assert shape() != before
+    out = wake("restore", "t", "--layout-only")
+    assert "1 workspace layout rebuilt" in out, out
+    same(before)
+    assert addresses == {c["class"]: c["address"] for c in clients()}, "nothing may be relaunched"
+    assert not [c for c in clients() if c["workspace"]["name"] == "special:hyprwake"], "left parked"
+    again = wake("restore", "t", "--layout-only")
+    assert "rebuilt" not in again and "5 already there" in again, again
+
+
+@case
+def master():
+    config("[restore]\nlayout = 'best-effort'\n")
+    ctl("eval", "hl.config({ general = { layout = 'master' } })")
+    launch("a", 4)
+    do("hl.dsp.focus({ workspace = '4' })")
+    for cls in ("b", "c"):
+        launch(cls, 4)
+    do("hl.dsp.layout('mfact exact 0.65')")
+    before = shape()
+    wake("save", "t")
+    close_all()
+    wake("restore", "t")
+    same(before)
+
+
+@case
+def floating_and_special():
+    config("")
+    launch("f", 2, ", float = true, move = {300, 200}, size = {700, 500}")
+    launch("s", "special:magic")
+    launch("n", "name:mail")
+    before = shape()
+    wake("save", "t")
+    close_all()
+    wake("restore", "t")
+    same(before)
+
+
+@case
+def two_monitors():
+    config("")
+    second_monitor()
+    launch("a", 1)
+    launch("b", 7)
+    do("hl.dsp.workspace.move({ workspace = '7', monitor = 'SIDE' })")
+    before = shape()
+    assert before["a"][4] != before["b"][4], "the case needs them apart"
+    wake("save", "t")
+    close_all()
+    wake("restore", "t")
+    same(before)
+
+
+@case
+def groups():
+    config("[restore]\ngroups = 'regroup'\n")
+    for cls in ("a", "b", "c"):
+        launch(cls, 3)
+    do("hl.dsp.focus({ workspace = '3' })")
+    session_tabs(["a", "b", "c"])
+    wake("save", "t")
+    close_all()
+    wake("restore", "t")
+    assert tabs("a") == ["a", "b", "c"], tabs("a")
+    # And from windows that are open but apart.
+    do(f"hl.dsp.group.toggle({{ window = 'address:{window('a')['address']}' }})")
+    wait("the group to dissolve", lambda: not window("a")["grouped"])
+    wake("restore", "t", "--layout-only", "-v")
+    assert tabs("a") == ["a", "b", "c"], tabs("a")
+
+
+def tabs(cls):
+    names = {c["address"]: c["class"] for c in clients()}
+    return [names[a] for a in window(cls)["grouped"]]
+
+
+def session_tabs(names):
+    do(f"hl.dsp.group.toggle({{ window = 'address:{window(names[0])['address']}' }})")
+    for last, cls in zip(names, names[1:]):
+        send(cls, 9)
+        focus(last)
+        send(cls, 3)
+        for side in "lrud":
+            if len(window(names[0])["grouped"]) > names.index(cls):
+                break
+            ctl("dispatch", f"hl.dsp.window.move({{ into_group = '{side}', window = 'address:{window(cls)['address']}' }})")
+    assert tabs(names[0]) == names, tabs(names[0])
+
+
+@case
+def refusals_keep_what_is_stored():
+    config("")
+    for cls in ("a", "b", "c", "d"):
+        launch(cls, 1)
+    wake("save", "whole")
+    wake("restore", "whole", "--force")
+    kept = stored("prerestore")
+    wake("save", "one", "--workspace", "1")
+    wake("restore", "one", ok=False)
+    assert stored("prerestore") == kept, "a refused restore replaced the kept copy"
+    wake("delete", "../../../victim", ok=False)
+
+
+@case
+def another_login_keeps_the_last_one():
+    config("")
+    for cls in ("a", "b", "c"):
+        launch(cls, 1)
+    wake("save")
+    path = "/run/w/data/hyprwake/sessions/latest.json"
+    old = stored("latest")
+    old["instance"] = "an earlier login"
+    with open(path, "w") as f:
+        json.dump(old, f)
+    close("a", "b")
+    wake("save")
+    assert len(stored("previous")["clients"]) == 3
+    assert len(stored("latest")["clients"]) == 1
+    close("c")
+    wake("restore", "--reason", "boot")
+    assert sorted(shape()) == ["a", "b", "c"]
+
+
+@case
+def watcher():
+    config("", "debounce_ms = 200\nsave_drop_window_secs = 3\n")
+    w = subprocess.Popen(["hyprwake", "watch"], stdout=subprocess.DEVNULL)
+    try:
+        wait("the watcher", lambda: os.path.exists("/run/w/state/hyprwake/watch.pid"))
+        time.sleep(0.3)
+        for cls in ("a", "b", "c", "d"):
+            launch(cls, 1)
+
+        def held():
+            try:
+                return len(stored("latest")["clients"])
+            except (OSError, ValueError):
+                return 0
+
+        wait("a save", lambda: held() == 4)
+        # A logout: most of them at once. The snapshot stays whole …
+        close("a", "b", "c")
+        time.sleep(1.2)
+        assert held() == 4, "a collapsing desktop was saved"
+        # … until they have stayed gone.
+        wait("the retry", lambda: held() == 1)
+        out = wake("undo")
+        assert sorted(shape()) == ["a", "b", "c", "d"], out
+        wait("a save", lambda: held() == 4)
+        assert w.poll() is None, "the watcher died"
+    finally:
+        w.terminate()
+        w.wait()
+
+
+@case
+def contexts():
+    # Not the default layout: that leaves the side a window opens on to
+    # wherever the mouse is.
+    config("[restore]\nlayout = 'best-effort'\n")
+    launch("mail", 1)
+    launch("x", 5)
+    launch("y", 5)
+    before = shape()
+    wake("save", "thesis", "--workspace", "5")
+    wake("open", "thesis")
+    assert shape() == before, "everything was open already"
+    wake("close", "thesis")
+    assert list(shape()) == ["mail"]
+    wake("open", "thesis")
+    same(before)
+
+
+@case
+def hotplug():
+    config("[monitors]\nhotplug = true\n", "debounce_ms = 200\n")
+    second_monitor()
+    launch("a", 1)
+    launch("b", 7)
+    launch("c", 8)
+    for ws in (7, 8):
+        do(f"hl.dsp.workspace.move({{ workspace = '{ws}', monitor = 'SIDE' }})")
+    docked = shape()
+    wake("save")
+    w = subprocess.Popen(["hyprwake", "watch"], stdout=subprocess.DEVNULL)
+    try:
+        wait("the watcher", lambda: os.path.exists("/run/w/state/hyprwake/watch.pid"))
+        time.sleep(0.3)
+        ctl("output", "remove", "SIDE")
+        wait("the workspaces to move", lambda: len({x[4] for x in shape().values()}) == 1)
+        time.sleep(2.5)
+        # Sent somewhere by hand while away, so that Hyprland's own memory of
+        # where it belongs is gone and only the record is left.
+        for ws in (7, 8):
+            ctl("dispatch", f"hl.dsp.workspace.move({{ workspace = '{ws}', monitor = 'MAIN' }})")
+        second_monitor()
+        side = next(m["id"] for m in ask("monitors") if m["name"] == "SIDE")
+        wait("the workspaces to come back",
+             lambda: [shape()[c][4] for c in "abc"] == [docked["a"][4], side, side])
+    finally:
+        w.terminate()
+        w.wait()
+    log = open("/run/w/state/hyprwake/hyprwake.log").read()
+    assert "hotplug: " in log, log
+
+
+@case
+def close_before_shutdown():
+    config("")
+    for cls in ("a", "b", "c"):
+        launch(cls, 1)
+    wake("close", "--all")
+    assert shape() == {}
+    assert len(stored("latest")["clients"]) == 3
+    # What the unit runs as the session stops, with the windows gone.
+    wake("save", "--final")
+    assert len(stored("latest")["clients"]) == 3
+    wake("restore", "--skip-next")
+    assert "skip" in wake("restore", "--max-age", "7d")
+    assert shape() == {}
+    wake("restore", "--max-age", "7d")
+    assert sorted(shape()) == ["a", "b", "c"]
+    assert json.loads(wake("verify", "--json"))["open"] == 3
+
+
+@case
+def close_all_saves_what_is_open_now():
+    # No watcher: what is stored is older than the desktop, and fuller.
+    config("")
+    for cls in ("a", "b", "c"):
+        launch(cls, 1)
+    wake("save")
+    close("b")
+    close("c")
+    launch("d", 2)
+    wake("close", "--all")
+    assert shape() == {}
+    kept = lambda: sorted(c["class"] for c in stored("latest")["clients"])
+    assert kept() == ["a", "d"], kept()
+    # Again, as when a program had asked first: one window is no session.
+    launch("a", 1)
+    wake("close", "--all")
+    assert kept() == ["a", "d"], kept()
+
+
+@case
+def asks_before_reconnecting():
+    config("[adapters]\nenable = ['ssh']\n[providers.t]\nkind = 'terminal'\nclasses = ['term']\n"
+           "binary = 'foot'\ncwd_flag = '-D'\nextra_args = ['--app-id=term']\n")
+    # -F none: in here root is somebody else, and ssh trusts no config of
+    # somebody else's. An ssh that needs no other machine: it waits for one to answer.
+    listener = subprocess.Popen(["python3", "-c",
+        "import socket; s=socket.create_server(('127.0.0.1',2222)); c=[]\nwhile True: c.append(s.accept())"])
+    try:
+        import socket
+        def up():
+            try:
+                socket.create_connection(("127.0.0.1", 2222)).close()
+                return True
+            except OSError:
+                return False
+        wait("the listener", up)
+        do("hl.dsp.exec_cmd([[foot --app-id=term ssh -F none -p 2222 127.0.0.1]], { workspace = '1 silent' })")
+        wait("term", lambda: window("term"))
+        ssh = lambda: subprocess.run(["pgrep", "-x", "ssh"], capture_output=True).returncode == 0
+        wait("ssh", ssh)
+        wake("save", "s")
+        assert stored("s")["clients"][0]["launch"]["argv"][-9:] == [
+            "hyprwake", "confirm", "--", "ssh", "-F", "none", "-p", "2222", "127.0.0.1"], stored("s")["clients"][0]
+        close("term")
+        wake("restore", "s")
+        wait("the question", lambda: subprocess.run(["pgrep", "-f", "hyprwake confirm"], capture_output=True).returncode == 0)
+        assert not ssh(), "reconnected without asking"
+        # Saved again unanswered, it is still the same terminal.
+        wake("save", "again")
+        assert stored("again")["clients"][0]["launch"] == stored("s")["clients"][0]["launch"]
+    finally:
+        listener.kill()
+
+
+@case
+def doctor_and_status():
+    config("")
+    launch("a", 1)
+    wake("save")
+    checks = {c["name"]: c for c in json.loads(wake("doctor", "--json"))}
+    assert checks["windows"]["status"] == "ok", checks["windows"]
+    assert checks["config"]["status"] == "ok", checks["config"]
+    assert json.loads(wake("status", "--json"))["current"] is True
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--list":
+        print("\n".join(CASES))
+    else:
+        CASES[sys.argv[1]]()
