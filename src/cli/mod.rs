@@ -148,7 +148,10 @@ enum Commands {
         class: Option<String>,
     },
     /// Show which adapters there are, and which are on
-    Adapters,
+    Adapters {
+        #[command(subcommand)]
+        command: Option<providers::AdaptersCommand>,
+    },
     /// Ask before running a command; what a restored terminal shows
     #[command(hide = true)]
     Confirm {
@@ -226,7 +229,7 @@ pub fn run() -> ExitCode {
         Commands::SupportBundle { output } => status::bundle(output, config, dir),
         Commands::Providers { class } => providers::show(class, config),
         Commands::Doctor { json } => status::doctor(config, dir, json),
-        Commands::Adapters => providers::adapters(config),
+        Commands::Adapters { command } => providers::adapters(command, config),
         Commands::Confirm { .. } | Commands::Hold { .. } | Commands::Completions { .. } => {
             unreachable!("handled above")
         }

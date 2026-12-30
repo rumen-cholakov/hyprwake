@@ -1,0 +1,23 @@
+# Asks the running nvim which session file it loaded or wrote last, and opens
+# that one: whatever its name, whichever plugin manages it, as long as it is
+# made with `:mksession`. (resession.nvim is not.) An nvim without a session
+# is left as it is, and so is one that is too busy to answer.
+# nvim says the name already escaped, because it runs `-S name` as a command
+# line, where a `%` or a `|` in a directory's name would mean something.
+# What comes back is the session as it was last written.
+# Tested with nvim 0.12.6: `:mksession`, persistence.nvim and auto-session.
+[adapter]
+name = "nvim-this-session"
+version = 1
+description = "Reopen nvim on the session it has loaded, whichever plugin made it"
+
+[tui.resume.nvim]
+id_kind = "text"
+id_command = ["sh", "-c", '''
+for pid in $(cat "/proc/$1/task/$1/children") "$1"; do
+  for socket in "$XDG_RUNTIME_DIR"/*."$pid".0; do
+    [ -S "$socket" ] && exec nvim --clean --server "$socket" --remote-expr "$2"
+  done
+done''', "sh", "{pid}", "filereadable(v:this_session) ? fnameescape(v:this_session) : ''"]
+keep_flags = ["-u"]
+args = ["-S", "{id}"]

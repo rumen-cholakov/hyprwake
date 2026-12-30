@@ -159,6 +159,7 @@ hyprwake doctor --json          # same checks, structured for local scripts
 hyprwake status --waybar        # one line for a Waybar custom module
 hyprwake providers [CLASS]      # which provider handles each window class
 hyprwake adapters               # support for more programs, and what is on
+hyprwake adapters add FILE      # take in somebody else's, after showing what it runs
 hyprwake close --all            # save, then close every window before a shutdown
 hyprwake completions bash       # or zsh, fish
 hyprwake support-bundle         # sanitized diagnostic report for an issue
@@ -293,7 +294,8 @@ programs = ["nvim", "yazi", "btop"]   # relaunched inside their terminal; a
                                       # name ("gemini", "aider")
 
 # Programs that can reopen a specific session. Two strategies, tried in
-# order; every rule below ships by default.
+# order; every rule below ships by default, in a longer form that also knows
+# older versions of the program.
 #
 # fd_glob reads the id out of a path the running program holds open — exact,
 # so several sessions in one directory each come back as themselves.
@@ -310,7 +312,7 @@ strip_flags = ["--resume", "-c", "--continue"]
 # where you can:
 [tui.resume.opencode]
 id_command = ["sqlite3", "file:{home}/.local/share/opencode/opencode.db?mode=ro",
-              "SELECT id FROM session WHERE directory = '{cwd_sql}' AND parent_id IS NULL ..."]
+              "SELECT id FROM session_v2 WHERE directory = '{cwd_sql}' AND parent_id IS NULL ..."]
 args = ["--session", "{id}"]
 fallback = ["--continue"]
 
@@ -324,6 +326,8 @@ id_command = ["sh", "-c", "db=$(ls -t \"$1\"/.codex/state_*.sqlite | head -1); e
 args = ["resume", "{id}"]
 fallback = ["resume", "--last"]
 strip_flags = ["resume", "--last"]
+# id_kind = "text" allows an id that is a path or has spaces, "args" several
+# arguments. program = "…" starts another program than the one that ran.
 
 [providers.spotify]
 kind = "command"             # replay the window's own argv
@@ -419,7 +423,17 @@ monitors = ["eDP-1", "Dell"] # exactly these are attached
 session = "docked"
 
 [adapters]
-enable = ["tmux", "nvim-session", "ssh"]  # see `hyprwake adapters`
+enable = ["tmux", "nvim-session", "ssh"]
+# 27 come with hyprwake, all off; `hyprwake adapters` lists them:
+#   session managers  tmux, zellij, screen, shpool, abduco, dtach
+#   editors           nvim (four ways), vim, kakoune, micro, emacsclient
+#   file managers     yazi, lf, ranger
+#   coding agents     aider, copilot, crush, gemini, goose, grok, kimi,
+#                     oh-my-pi, pi, qwen
+#   remote            ssh, mosh
+# Your own go in ~/.config/hyprwake/adapters/ and are on by being there. One
+# somebody else wrote comes in with `hyprwake adapters add FILE`, which shows
+# every command it would run, and is off until it is named here.
 
 [tui]
 confirm = ["ssh"]            # ask in the terminal before running it again

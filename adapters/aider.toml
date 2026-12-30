@@ -1,0 +1,17 @@
+# aider has no sessions, but writes the conversation to a file in the
+# directory and reads it back when told to. A message on the command line is
+# dropped, or it would be sent again. Files added while it ran have to be
+# added again.
+# Tested with aider 0.86.2, against a stand-in for the AI service.
+[adapter]
+name = "aider"
+version = 1
+description = "Reopen aider with the conversation of its directory"
+
+[tui]
+programs = ["aider"]
+
+[tui.resume.aider]
+args = ["--restore-chat-history"]
+fallback = ["--restore-chat-history"]
+strip_flags = ["-m", "--msg", "--message", "-f", "--message-file", "--restore-chat-history", "--no-restore-chat-history"]

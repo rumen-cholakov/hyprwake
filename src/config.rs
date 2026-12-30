@@ -80,7 +80,8 @@ impl Default for ShareConfig {
 /// Which adapters are on; see [`crate::adapters`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AdapterConfig {
-    /// Ones that come with hyprwake, by name.
+    /// Ones to use, by name: those that come with hyprwake and those added
+    /// with `hyprwake adapters add` are off until they are here.
     #[serde(default)]
     pub enable: Vec<String>,
     /// Ones not to use, although their file is there.
@@ -373,7 +374,7 @@ pub struct TuiConfig {
 /// running program holds open, which is exact. `id_command` runs a helper
 /// that prints the id for a working directory, for programs that keep their
 /// sessions in a database instead.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResumeConfig {
     /// Path pattern matched against the program's open files. One segment
     /// carries `{id}`; `*` matches within a segment.
@@ -385,6 +386,15 @@ pub struct ResumeConfig {
     /// are substituted. It runs as you, at save time, with a short timeout.
     #[serde(default)]
     pub id_command: Vec<String>,
+    /// What an id may look like; anything else counts as no id.
+    #[serde(default)]
+    pub id_kind: IdKind,
+    /// Start this program instead of the one that was running, for a client
+    /// only its wrapper can start: `mosh-client` has no way in without the
+    /// key `mosh` gave it. With neither an id nor a `fallback` there is then
+    /// nothing worth starting, and the terminal comes back with its shell.
+    #[serde(default)]
+    pub program: Option<String>,
     /// Arguments appended when an id is recovered; `{id}` is substituted.
     pub args: Vec<String>,
     /// Arguments used when no id could be recovered.
@@ -392,7 +402,7 @@ pub struct ResumeConfig {
     pub fallback: Vec<String>,
     /// Flags to drop from the captured argv first, so a session started with
     /// its own resume flag is not asked to resume twice. A non-flag token
-    /// following one of these is dropped with it.
+    /// following one of these is dropped with it, and so is `--flag=value`.
     #[serde(default)]
     pub strip_flags: Vec<String>,
     /// Replace the program's arguments rather than add to them: keep the
@@ -402,6 +412,25 @@ pub struct ResumeConfig {
     /// -A -s work`, with `keep_flags = ["-S", "-L", "-f"]`.
     #[serde(default)]
     pub keep_flags: Option<Vec<String>>,
+}
+
+/// What an id is made of, and so what is refused as one.
+///
+/// It only ever becomes arguments, never part of a script, so what matters
+/// is that nobody else's text can pass for an option or for another line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IdKind {
+    /// One plain word: letters, digits, `-`, `_`, `.` and `:`.
+    #[default]
+    Token,
+    /// One line of anything: a path, a name with spaces. Not starting with
+    /// a `-`.
+    Text,
+    /// Several arguments, each ended by a NUL as in `/proc/<pid>/cmdline`:
+    /// part of the command line the program was started with. All of them
+    /// take the place of an `{id}` that stands alone in `args`.
+    Args,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -613,11 +642,16 @@ fn default_tui_programs() -> Vec<String> {
         "claude",
         "codex",
         "opencode",
+        "opencode.exe",
     ]
     .into_iter()
     .map(String::from)
     .collect()
 }
+
+/// Shell for asking the SQLite database `$db` each query among the arguments
+/// until one of them fits its schema, whether or not that one finds a row.
+const FIRST_THAT_WORKS: &str = "for q; do sqlite3 \"$db\" \"$q\" 2>/dev/null && exit; done";
 
 /// Claude Code keeps a per-session directory open under /tmp whose name is
 /// the session id, so the exact conversation can be reopened. `--continue`
@@ -629,7 +663,6 @@ fn default_resume_rules() -> HashMap<String, ResumeConfig> {
         "claude".to_string(),
         ResumeConfig {
             fd_glob: Some("/tmp/claude-*/*/{id}/*".to_string()),
-            id_command: vec![],
             args: vec!["--resume".to_string(), "{id}".to_string()],
             fallback: vec!["--continue".to_string()],
             strip_flags: vec![
@@ -637,46 +670,60 @@ fn default_resume_rules() -> HashMap<String, ResumeConfig> {
                 "--continue".to_string(),
                 "-c".to_string(),
             ],
-            keep_flags: None,
+            ..Default::default()
         },
     );
     // codex keeps no per-session file open; its state database records the
     // working directory of every thread, so the session for this directory
     // can be looked up. The database name carries a migration number, hence
-    // the glob for the newest one — which is the only reason this needs a
-    // shell at all.
+    // the glob for the newest one, which is one reason this needs a shell.
     //
-    // The home directory and the query arrive as positional parameters ($1,
-    // $2) rather than spliced into the script, so no directory name is ever
+    // The other is that a thread codex started for itself must not be the one
+    // that comes back: a subagent's, or one attached to another thread. Both
+    // share the directory and are often newer. What tells them apart was
+    // added over time, and a query that names a table or column the database
+    // lacks fails, so older ones follow it. Validated against databases of
+    // 0.153.2 (which knows no attached threads) and 0.180.0.
+    //
+    // The home directory and the queries arrive as positional parameters
+    // rather than spliced into the script, so no directory name is ever
     // parsed as shell. 0.1.3 spliced `{cwd_sql}` into the script text, and a
     // directory named `$(…)` was executed on every save.
+    let codex = |only: &str| {
+        format!(
+            "SELECT id FROM threads WHERE cwd = '{{cwd_sql}}' AND archived = 0{only} \
+             ORDER BY updated_at DESC LIMIT 1;"
+        )
+    };
+    let spawned = " AND id NOT IN (SELECT child_thread_id FROM thread_spawn_edges)";
     rules.insert(
         "codex".to_string(),
         ResumeConfig {
-            fd_glob: None,
             id_command: vec![
                 "sh".to_string(),
                 "-c".to_string(),
-                "db=$(ls -t \"$1\"/.codex/state_*.sqlite 2>/dev/null | head -1); \
-                 [ -n \"$db\" ] || exit 0; \
-                 exec sqlite3 \"file:$db?mode=ro\" \"$2\" 2>/dev/null"
-                    .to_string(),
+                format!(
+                    "db=$(ls -t \"$1\"/.codex/state_*.sqlite 2>/dev/null | head -1); \
+                     [ -n \"$db\" ] || exit 0; db=\"file:$db?mode=ro\"; shift; {FIRST_THAT_WORKS}"
+                ),
                 "sh".to_string(),
                 "{home}".to_string(),
-                "SELECT id FROM threads WHERE cwd = '{cwd_sql}' AND archived = 0 \
-                 ORDER BY updated_at DESC LIMIT 1;"
-                    .to_string(),
+                codex(&format!(" AND attached_thread_parent_id IS NULL{spawned}")),
+                codex(spawned),
+                codex(""),
             ],
             args: vec!["resume".to_string(), "{id}".to_string()],
             fallback: vec!["resume".to_string(), "--last".to_string()],
             strip_flags: vec!["resume".to_string(), "--last".to_string()],
-            keep_flags: None,
+            ..Default::default()
         },
     );
     // opencode keeps its sessions in SQLite, one row per conversation, keyed
-    // by the directory it was started in. No shell: sqlite3 is run directly
-    // and the query is an ordinary argument. Validated against 1.18.32:
+    // by the directory it was started in. Validated against 1.18.32 and
+    // 2.7.0, and a database the second took over from the first:
     //
+    // - 2.x keeps them in `session_v2`. It leaves the old `session` table
+    //   behind, out of date, so that one counts only where it is alone.
     // - `directory` is the physical working directory (what /proc/<pid>/cwd
     //   reports), not the git worktree root — even when entered through a
     //   symlink.
@@ -689,33 +736,48 @@ fn default_resume_rules() -> HashMap<String, ResumeConfig> {
     //   project-wide rather than per-directory: it can pick a sibling
     //   directory's conversation. Acceptable as the fallback, which is only
     //   reached when the exact lookup fails.
-    // - `--prompt` is stripped: replaying it would resend the prompt on
-    //   every restore.
+    // - `--prompt` (`-p` in 2.x) is stripped: replaying it would resend the
+    //   prompt on every restore.
+    let opencode = |table: &str| {
+        format!(
+            "SELECT id FROM {table} WHERE directory = '{{cwd_sql}}' \
+             AND parent_id IS NULL AND time_archived IS NULL \
+             ORDER BY time_updated DESC LIMIT 1;"
+        )
+    };
+    let opencode = ResumeConfig {
+        id_command: vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("db=$1; shift; {FIRST_THAT_WORKS}"),
+            "sh".to_string(),
+            "file:{home}/.local/share/opencode/opencode.db?mode=ro".to_string(),
+            opencode("session_v2"),
+            opencode("session"),
+        ],
+        args: vec!["--session".to_string(), "{id}".to_string()],
+        fallback: vec!["--continue".to_string()],
+        strip_flags: vec![
+            "--session".to_string(),
+            "-s".to_string(),
+            "--continue".to_string(),
+            "-c".to_string(),
+            "--fork".to_string(),
+            "--prompt".to_string(),
+            "-p".to_string(),
+        ],
+        ..Default::default()
+    };
+    // What npm, and so mise, installs since 2.x calls itself opencode.exe,
+    // from a path that changes with every version.
     rules.insert(
-        "opencode".to_string(),
+        "opencode.exe".to_string(),
         ResumeConfig {
-            fd_glob: None,
-            id_command: vec![
-                "sqlite3".to_string(),
-                "file:{home}/.local/share/opencode/opencode.db?mode=ro".to_string(),
-                "SELECT id FROM session WHERE directory = '{cwd_sql}' \
-                 AND parent_id IS NULL AND time_archived IS NULL \
-                 ORDER BY time_updated DESC LIMIT 1;"
-                    .to_string(),
-            ],
-            args: vec!["--session".to_string(), "{id}".to_string()],
-            fallback: vec!["--continue".to_string()],
-            strip_flags: vec![
-                "--session".to_string(),
-                "-s".to_string(),
-                "--continue".to_string(),
-                "-c".to_string(),
-                "--fork".to_string(),
-                "--prompt".to_string(),
-            ],
-            keep_flags: None,
+            program: Some("opencode".to_string()),
+            ..opencode.clone()
         },
     );
+    rules.insert("opencode".to_string(), opencode);
     rules
 }
 
@@ -1121,8 +1183,11 @@ args = ["--session", "{id}"]
                     &cwd,
                     &home.path().to_string_lossy(),
                 ) {
-                    let _ =
-                        crate::resume::run_id_command(&command, std::time::Duration::from_secs(5));
+                    let _ = crate::resume::run_id_command(
+                        &command,
+                        rule.id_kind,
+                        std::time::Duration::from_secs(5),
+                    );
                 }
                 if marker.exists() {
                     ran.push(format!("{name}: {template}"));
@@ -1170,8 +1235,12 @@ args = ["--session", "{id}"]
             let command =
                 crate::resume::render_command(&rule.id_command, &cwd, &home.to_string_lossy())
                     .unwrap_or_else(|| panic!("{name}: refused {cwd:?}"));
-            let got = crate::resume::run_id_command(&command, std::time::Duration::from_secs(5));
-            assert_eq!(got.as_deref(), Some(*id), "{name}: {cwd:?}");
+            let got = crate::resume::run_id_command(
+                &command,
+                rule.id_kind,
+                std::time::Duration::from_secs(5),
+            );
+            assert_eq!(got, Some(vec![id.to_string()]), "{name}: {cwd:?}");
         }
         assert!(!marker.exists(), "{name}: a directory name was executed");
     }
@@ -1250,6 +1319,63 @@ args = ["--session", "{id}"]
     }
 
     #[test]
+    fn a_thread_codex_started_for_itself_is_not_the_one_that_comes_back() {
+        if which::which("sqlite3").is_err() {
+            eprintln!("skipped: sqlite3 not installed");
+            return;
+        }
+        // The tables as 0.153.2 has them, and with what 0.169 added.
+        for (more, attached) in [
+            ("", ""),
+            (
+                ", attached_thread_parent_id TEXT",
+                "INSERT INTO threads VALUES ('attached', '/w', 0, 9, 'own');",
+            ),
+        ] {
+            let home = tempfile::TempDir::new().unwrap();
+            std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+            let sql = format!(
+                "CREATE TABLE threads (id TEXT, cwd TEXT, archived INTEGER, updated_at INTEGER{more});
+                 CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
+                 INSERT INTO threads (id, cwd, archived, updated_at)
+                     VALUES ('own', '/w', 0, 1), ('spawned', '/w', 0, 8);
+                 INSERT INTO thread_spawn_edges VALUES ('own', 'spawned'); {attached}"
+            );
+            assert!(sqlite(&home.path().join(".codex/state_5.sqlite"), &sql));
+            check_rule_against("codex", home.path(), &[("/w", "own")]);
+        }
+    }
+
+    #[test]
+    fn the_sessions_opencode_2_left_behind_do_not_count() {
+        if which::which("sqlite3").is_err() {
+            eprintln!("skipped: sqlite3 not installed");
+            return;
+        }
+        let home = tempfile::TempDir::new().unwrap();
+        let dir = home.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&dir).unwrap();
+        let columns = "(id TEXT, directory TEXT, parent_id TEXT, time_archived INTEGER, \
+                       time_updated INTEGER)";
+        let sql = format!(
+            "CREATE TABLE session {columns}; CREATE TABLE session_v2 {columns};
+             INSERT INTO session VALUES ('stale', '/w', NULL, NULL, 9), ('gone', '/x', NULL, NULL, 9);
+             INSERT INTO session_v2 VALUES ('current', '/w', NULL, NULL, 1);"
+        );
+        assert!(sqlite(&dir.join("opencode.db"), &sql));
+        // Under either name of the program.
+        check_rule_against("opencode", home.path(), &[("/w", "current")]);
+        check_rule_against("opencode.exe", home.path(), &[("/w", "current")]);
+        let rule = &Config::default().tui.resume["opencode.exe"];
+        assert_eq!(rule.program.as_deref(), Some("opencode"));
+        let command =
+            crate::resume::render_command(&rule.id_command, "/x", &home.path().to_string_lossy());
+        let timeout = std::time::Duration::from_secs(5);
+        let id = crate::resume::run_id_command(&command.unwrap(), rule.id_kind, timeout);
+        assert_eq!(id, None, "one 2.x no longer knows");
+    }
+
+    #[test]
     fn a_missing_database_falls_back_rather_than_failing() {
         let home = tempfile::TempDir::new().unwrap();
         let c: Config = toml::from_str("").unwrap();
@@ -1262,7 +1388,11 @@ args = ["--session", "{id}"]
             )
             .unwrap();
             assert_eq!(
-                crate::resume::run_id_command(&command, std::time::Duration::from_secs(5)),
+                crate::resume::run_id_command(
+                    &command,
+                    rule.id_kind,
+                    std::time::Duration::from_secs(5)
+                ),
                 None,
                 "{name}"
             );

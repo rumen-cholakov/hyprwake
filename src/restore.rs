@@ -760,6 +760,8 @@ impl<'a> Executor<'a> {
                 continue;
             }
             match step {
+                // Hyprland would put a window that opens beside a group into it.
+                Step::Regroup { clients, .. } if self.others_expected(clients) => continue,
                 Step::Arrange { workspace, .. } => {
                     if self.passing_through(workspace) || !self.arrange(workspace, true) {
                         continue;
@@ -770,6 +772,14 @@ impl<'a> Executor<'a> {
             }
             self.done.insert(n);
         }
+    }
+
+    /// Whether other windows of the workspace `clients` are on have not come.
+    fn others_expected(&self, clients: &[usize]) -> bool {
+        let workspace = |c: usize| self.target(c).workspace.selector();
+        let here = clients.first().map(|c| workspace(*c));
+        (0..self.session.clients.len())
+            .any(|c| !self.paired.contains_key(&c) && Some(workspace(c)) == here)
     }
 
     /// Whether a window that just came is tiled on `workspace`, and may be on

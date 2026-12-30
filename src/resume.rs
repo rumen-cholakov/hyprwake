@@ -26,6 +26,7 @@
 /// ```text
 /// /tmp/claude-*/*/{id}/*
 /// ```
+use crate::config::IdKind;
 use crate::helper;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -69,24 +70,48 @@ pub fn find_id<'a>(pattern: &str, paths: impl IntoIterator<Item = &'a str>) -> O
 }
 
 /// Substitute a captured id into a program's resume arguments.
-pub fn render_args(args: &[String], id: &str) -> Vec<String> {
-    args.iter().map(|a| a.replace("{id}", id)).collect()
+pub fn render_args(args: &[String], id: &[String]) -> Vec<String> {
+    let first = id.first().map_or("", String::as_str);
+    args.iter()
+        .flat_map(|a| match a.as_str() {
+            "{id}" => id.to_vec(),
+            _ => vec![a.replace("{id}", first)],
+        })
+        .collect()
 }
 
-/// Accept an id only if it is a single harmless token.
+/// Accept an id only if it is what its rule says ids look like: one argument,
+/// or for [`IdKind::Args`] however many there are.
 ///
 /// The value ends up on a command line, and it comes from a filesystem path
 /// or the stdout of a helper command, so it is checked rather than trusted.
-pub fn sanitize_id(raw: &str) -> Option<String> {
-    let id = raw.lines().next()?.trim();
-    if id.is_empty() || id.len() > 128 {
-        return None;
-    }
-    let ok = id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'));
-    ok.then(|| id.to_string())
+/// No shell sees it on the way, so any character is harmless in it but those
+/// that end a line.
+pub fn accept_id(raw: &str, kind: IdKind) -> Option<Vec<String>> {
+    let one_line = |a: &str| a.len() <= MAX_ARG && !a.chars().any(char::is_control);
+    let line = raw.lines().next().unwrap_or_default();
+    let id = match kind {
+        IdKind::Token => {
+            let id = line.trim();
+            let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':');
+            (!id.is_empty() && id.len() <= 128 && id.chars().all(plain)).then(|| vec![id])
+        }
+        IdKind::Text => {
+            let ok = !line.trim().is_empty() && !line.starts_with('-') && one_line(line);
+            ok.then(|| vec![line])
+        }
+        IdKind::Args => {
+            let args: Vec<&str> = raw.split_terminator('\0').collect();
+            let ok = !args.is_empty() && args.len() <= MAX_ARGS && args.iter().all(|a| one_line(a));
+            ok.then_some(args)
+        }
+    };
+    id.map(|id| id.into_iter().map(String::from).collect())
 }
+
+/// The same limits as for what an external helper returns.
+const MAX_ARG: usize = 4096;
+const MAX_ARGS: usize = 256;
 
 /// Fill `{cwd}`, `{cwd_sql}` and `{home}` into an id-command.
 ///
@@ -186,6 +211,29 @@ pub(crate) fn script_argument(command: &[String]) -> Option<usize> {
         .map(|p| i + 1 + p + 1)
 }
 
+/// Whether a command has a value put into the text of a script, where
+/// `render_command` would have to refuse some of them. For an adapter by
+/// somebody else that is reason enough not to take it.
+///
+/// Looked for behind every argument, not only the first: `xargs sh -c '…'`
+/// is a script too.
+pub fn splices_into_script(command: &[String]) -> bool {
+    const VALUES: [&str; 5] = ["{cwd}", "{cwd_sql}", "{home}", "{pid}", "{id}"];
+    let spliced = |a: &String| VALUES.iter().any(|v| a.contains(v));
+    (0..command.len()).any(|i| {
+        let rest = &command[i..];
+        let name = rest[0].rsplit('/').next().unwrap_or_default();
+        if script_flag(name).is_none() {
+            return false;
+        }
+        match script_argument(rest) {
+            // The flags before it count, for `python -c'…'` is one argument.
+            Some(script) => rest[1..].iter().take(script).any(spliced),
+            None => rest[1..].iter().any(|a| a.starts_with('-') && spliced(a)),
+        }
+    })
+}
+
 /// Whether a value can sit anywhere in script text without the interpreter
 /// acting on it: no expansion, no quote that could close a literal, no
 /// command separator, no escape.
@@ -203,7 +251,7 @@ fn inert_in_script(value: &str) -> bool {
 ///
 /// Bounded by a timeout: this runs on every save, including from the
 /// watcher, and a helper that blocks must not stall the snapshot.
-pub fn run_id_command(command: &[String], timeout: Duration) -> Option<String> {
+pub fn run_id_command(command: &[String], kind: IdKind, timeout: Duration) -> Option<Vec<String>> {
     let (program, args) = command.split_first()?;
     let mut child = helper::contained(Command::new(program).args(args))
         .stdin(Stdio::null())
@@ -212,7 +260,7 @@ pub fn run_id_command(command: &[String], timeout: Duration) -> Option<String> {
         .spawn()
         .ok()?;
     match helper::output(&mut child, MAX_OUTPUT, timeout) {
-        Ok((_, output)) => sanitize_id(&output),
+        Ok((_, output)) => accept_id(&output, kind),
         Err(helper::TimedOut) => {
             crate::logging::log(format!("resume: id command timed out: {program}"));
             None
@@ -296,25 +344,55 @@ mod tests {
     #[test]
     fn a_plausible_id_is_accepted() {
         assert_eq!(
-            sanitize_id("01a02bbb-4956-78a1-bf64-5409e7269c76\n").as_deref(),
-            Some("01a02bbb-4956-78a1-bf64-5409e7269c76")
+            accept_id("01a02bbb-4956-78a1-bf64-5409e7269c76\n", IdKind::Token),
+            Some(args(&["01a02bbb-4956-78a1-bf64-5409e7269c76"]))
+        );
+    }
+
+    #[test]
+    fn text_is_one_line_that_is_not_an_option() {
+        let accept = |raw: &str| accept_id(raw, IdKind::Text);
+        for fine in [
+            "/w/my file; $(id)|x",
+            "me@host",
+            "Проекти",
+            " led by a space",
+        ] {
+            assert_eq!(accept(&format!("{fine}\nmore\n")), Some(args(&[fine])));
+        }
+        for not in ["", "  ", "--yolo", "a\tb", "a\x1b[2Jb", &"x".repeat(5000)] {
+            assert_eq!(accept(not), None, "{not:?}");
+        }
+    }
+
+    #[test]
+    fn several_arguments_stay_apart_and_take_the_place_of_one() {
+        let accept = |raw: &str| accept_id(raw, IdKind::Args);
+        let id = accept("my s\0sh\0-c\0echo a; b\0").unwrap();
+        assert_eq!(id, args(&["my s", "sh", "-c", "echo a; b"]));
+        assert_eq!(accept("my s\0\0last").unwrap().len(), 3, "an empty one too");
+        assert_eq!(accept("one\0two\nlines\0"), None, "not half of it");
+        assert_eq!(accept(""), None);
+        assert_eq!(
+            render_args(&args(&["-A", "{id}", "--as={id}"]), &id),
+            args(&["-A", "my s", "sh", "-c", "echo a; b", "--as=my s"])
         );
     }
 
     #[test]
     fn a_dangerous_or_empty_id_is_refused() {
         // The id reaches a command line; anything shell-ish is not an id.
-        assert_eq!(sanitize_id("id; rm -rf /"), None);
-        assert_eq!(sanitize_id("a b"), None);
-        assert_eq!(sanitize_id("$(whoami)"), None);
-        assert_eq!(sanitize_id(""), None);
-        assert_eq!(sanitize_id("   "), None);
-        assert_eq!(sanitize_id(&"x".repeat(200)), None);
+        assert_eq!(accept_id("id; rm -rf /", IdKind::Token), None);
+        assert_eq!(accept_id("a b", IdKind::Token), None);
+        assert_eq!(accept_id("$(whoami)", IdKind::Token), None);
+        assert_eq!(accept_id("", IdKind::Token), None);
+        assert_eq!(accept_id("   ", IdKind::Token), None);
+        assert_eq!(accept_id(&"x".repeat(200), IdKind::Token), None);
     }
 
     #[test]
     fn only_the_first_line_of_output_is_taken() {
-        assert_eq!(sanitize_id("abc\ndef").as_deref(), Some("abc"));
+        assert_eq!(accept_id("abc\ndef", IdKind::Token), Some(args(&["abc"])));
     }
 
     #[test]
@@ -430,28 +508,37 @@ mod tests {
     fn an_id_command_returns_its_output() {
         let cmd = vec!["printf".to_string(), "abc-123".to_string()];
         assert_eq!(
-            run_id_command(&cmd, Duration::from_secs(5)).as_deref(),
-            Some("abc-123")
+            run_id_command(&cmd, IdKind::Token, Duration::from_secs(5)),
+            Some(args(&["abc-123"]))
         );
     }
 
     #[test]
     fn an_id_command_that_prints_nothing_yields_nothing() {
         let cmd = vec!["true".to_string()];
-        assert_eq!(run_id_command(&cmd, Duration::from_secs(5)), None);
+        assert_eq!(
+            run_id_command(&cmd, IdKind::Token, Duration::from_secs(5)),
+            None
+        );
     }
 
     #[test]
     fn a_missing_id_command_is_not_an_error() {
         let cmd = vec!["hyprwake-no-such-helper".to_string()];
-        assert_eq!(run_id_command(&cmd, Duration::from_secs(5)), None);
+        assert_eq!(
+            run_id_command(&cmd, IdKind::Token, Duration::from_secs(5)),
+            None
+        );
     }
 
     #[test]
     fn a_wedged_id_command_is_killed() {
         let cmd = vec!["sleep".to_string(), "30".to_string()];
         let start = std::time::Instant::now();
-        assert_eq!(run_id_command(&cmd, Duration::from_millis(200)), None);
+        assert_eq!(
+            run_id_command(&cmd, IdKind::Token, Duration::from_millis(200)),
+            None
+        );
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "must not wait for the child"
@@ -460,7 +547,32 @@ mod tests {
 
     #[test]
     fn arguments_are_rendered_with_the_id() {
-        let args = vec!["--resume".to_string(), "{id}".to_string()];
-        assert_eq!(render_args(&args, "abc"), vec!["--resume", "abc"]);
+        assert_eq!(
+            render_args(&args(&["--resume", "{id}"]), &args(&["abc"])),
+            args(&["--resume", "abc"])
+        );
+    }
+
+    #[test]
+    fn a_value_inside_a_script_is_found_wherever_the_script_is() {
+        for spliced in [
+            &["sh", "-c", "echo {cwd}"][..],
+            &["env", "A=1", "bash", "-ec", "x '{cwd_sql}'"],
+            &["xargs", "-0", "/bin/sh", "-c", "echo ${id}"],
+            &["timeout", "3", "python3.12", "-c", "print('{home}')"],
+            &["python3", "-cprint('{home}')"],
+            &["sh", "-c", "kill -0 {pid}"],
+        ] {
+            assert!(splices_into_script(&args(spliced)), "{spliced:?}");
+        }
+        for fine in [
+            &["sh", "-c", "echo \"$1\" ${id:-none}", "sh", "{cwd}"][..],
+            &["sqlite3", "{home}/x.db", "SELECT '{cwd_sql}'"],
+            &["crush", "--session", "{id}"],
+            &["env", "DIR={cwd}", "sh", "-c", "echo \"$DIR\""],
+            &["sh"],
+        ] {
+            assert!(!splices_into_script(&args(fine)), "{fine:?}");
+        }
     }
 }

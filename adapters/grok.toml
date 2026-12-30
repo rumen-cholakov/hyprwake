@@ -1,0 +1,26 @@
+# Grok Build writes down which session each of its processes is on, so each
+# terminal comes back on its own. The list lags a few seconds behind, so the
+# log it holds open is asked too. Of the command line only the model and the
+# working mode are kept, so no prompt is sent again. There is no fallback,
+# because `--continue` ends at once where there is no session. With
+# `features.resume_cut_off_turn` on (it is off by default) grok goes on with a
+# turn that was cut off: add "grok" to [tui] confirm then.
+# Tested with grok 1.0.122, against a stand-in for the AI service.
+[adapter]
+name = "grok"
+version = 1
+description = "Reopen Grok Build on the session it was in"
+
+[tui]
+programs = ["grok"]
+
+[tui.resume.grok]
+id_command = ["sh", "-c", '''
+tr -d ' \n' < "$2/.grok/active_sessions.json" | grep -o '{[^}]*}' | grep "\"pid\":$1[,}]" |
+  sed -n 's/.*"session_id":"\([^"]*\)".*/\1/p' | grep . && exit
+for fd in "/proc/$1/fd/"*; do
+  file=$(readlink "$fd")
+  case $file in */sessions/*/*/events.jsonl) file=${file%/*}; echo "${file##*/}"; exit ;; esac
+done''', "sh", "{pid}", "{home}"]
+args = ["--resume", "{id}"]
+keep_flags = ["-m", "--model", "--permission-mode"]

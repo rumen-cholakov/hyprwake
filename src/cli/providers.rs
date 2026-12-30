@@ -1,7 +1,21 @@
 //! `providers` and `adapters`: how each program is brought back.
 
 use hyprwake::config::Config;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+#[derive(clap::Subcommand)]
+pub enum AdaptersCommand {
+    /// Take in an adapter somebody else wrote, after showing what it runs
+    Add {
+        /// The adapter, a TOML file
+        file: PathBuf,
+        /// Do not ask
+        #[arg(long)]
+        yes: bool,
+    },
+}
 
 /// What a compatibility report needs: which mechanism applies to which class,
 /// and where that was declared.
@@ -125,9 +139,49 @@ pub fn show(class: Option<String>, config: &Config) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-pub fn adapters(config: &Config) -> ExitCode {
+pub fn adapters(command: Option<AdaptersCommand>, config: &Config) -> ExitCode {
     let dir = hyprwake::adapters::dir(&hyprwake::config::config_path());
-    let found = hyprwake::adapters::find(&dir);
+    match command {
+        Some(AdaptersCommand::Add { file, yes }) => add(&file, yes, &dir, config),
+        None => list(&dir, config),
+    }
+}
+
+fn add(file: &Path, yes: bool, dir: &Path, config: &Config) -> ExitCode {
+    let offer = match hyprwake::adapters::offer(file, dir) {
+        Ok(offer) => offer,
+        Err(e) => return super::fail(hyprwake::adapters::shown(&e)),
+    };
+    let to = offer.file();
+    println!("{}", offer.describe());
+    let on = config.adapters.enable.iter().any(|n| n == offer.name());
+    if to.exists() {
+        println!("It replaces {}.", to.display());
+    }
+    if !yes {
+        print!("Add it? [y/N] ");
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut answer);
+        if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+            return super::fail("nothing was added");
+        }
+    }
+    if let Err(e) = offer.add() {
+        return super::fail(format!("{}: {e}", to.display()));
+    }
+    println!("Added as {}.", to.display());
+    if on {
+        println!("It is on, because your config names it.");
+    } else {
+        println!("It is off. Turn it on by naming it in your config:");
+        println!("  [adapters]\n  enable = [\"{}\"]", offer.name());
+    }
+    ExitCode::SUCCESS
+}
+
+fn list(dir: &Path, config: &Config) -> ExitCode {
+    let found = hyprwake::adapters::find(dir);
     let listed = found.list(config);
     let width = listed.iter().map(|a| a.name.len()).max().unwrap_or(0);
     for a in &listed {
@@ -146,6 +200,7 @@ pub fn adapters(config: &Config) -> ExitCode {
     println!();
     println!("Turn one on with [adapters] enable = [\"tmux\"], or add your own to");
     println!("{}/", dir.display());
+    println!("One that somebody else wrote: hyprwake adapters add FILE");
     for problem in &found.problems {
         eprintln!("hyprwake: not used: {problem}");
     }

@@ -1,0 +1,19 @@
+# goose writes a row for a session when it starts, with the directory it
+# started in. Two terminals in one directory both come back on the newest.
+# There is no fallback: a bare `--resume` takes the newest session of any
+# directory. Nothing of the command line is kept, so no prompt is sent again.
+# Tested with goose 1.64.0, against a stand-in for the AI service.
+[adapter]
+name = "goose"
+version = 1
+description = "Reopen goose on the newest session of its directory"
+
+[tui]
+programs = ["goose"]
+
+[tui.resume.goose]
+id_command = ["sqlite3", "file:{home}/.local/share/goose/sessions/sessions.db?mode=ro", """
+SELECT id FROM sessions WHERE working_dir = '{cwd_sql}' AND session_type = 'user' \
+AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 1;"""]
+args = ["session", "--resume", "--history", "--session-id", "{id}"]
+keep_flags = []

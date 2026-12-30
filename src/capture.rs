@@ -2,8 +2,7 @@
 
 use crate::browsers;
 use crate::compositor::{Compositor, CompositorError, Output, Window};
-use crate::config::LayoutMode;
-use crate::config::{Config, TerminalConfig};
+use crate::config::{Config, IdKind, LayoutMode, TerminalConfig};
 use crate::external::{self, ExternalConfig};
 use crate::layout::Tiling;
 use crate::process::ProcessInfoProvider;
@@ -381,32 +380,36 @@ fn terminal_argv(
             .or_else(|| process.comm(tui).map(|c| vec![c]))?;
         // A script an interpreter runs is relaunched by its own name, not by
         // the interpreter and a path into its install, which an upgrade moves
-        // (mise keeps one directory per version).
-        if process.comm(tui).as_deref() != process.program(tui).as_deref() {
-            if let (Some(name), Some((_, rest))) =
-                (process.program(tui), crate::process::script_name(&argv))
-            {
+        // (mise keeps one directory per version). Started through its `#!`
+        // line the kernel already calls it by that name, and only its command
+        // line has the interpreter first.
+        if let (Some(name), Some((script, rest))) =
+            (process.program(tui), crate::process::script_name(&argv))
+        {
+            let file = std::path::Path::new(&argv[0]).file_name();
+            if script == name && file.is_none_or(|f| f != name.as_str()) {
                 argv = std::iter::once(name)
                     .chain(argv.into_iter().skip(rest))
                     .collect();
             }
         }
-        let mut argv: Vec<String> = argv
+        let argv: Vec<String> = argv
             .into_iter()
             .filter(|a| !VOLATILE_ARG_PREFIXES.iter().any(|p| a.starts_with(p)))
             .collect();
         let cwd = process
             .cwd(tui)
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or(home);
-        argv = with_resume_args(argv, tui, &cwd, process, config);
-        if process
-            .program(tui)
-            .is_some_and(|p| config.tui.confirm.contains(&p))
-        {
-            argv = crate::confirm::asking(argv);
+            .unwrap_or_else(|| home.clone());
+        if let Some(mut argv) = with_resume_args(argv, tui, &cwd, process, config) {
+            if process
+                .program(tui)
+                .is_some_and(|p| config.tui.confirm.contains(&p))
+            {
+                argv = crate::confirm::asking(argv);
+            }
+            return Some(term.build_argv(&cwd, Some(&argv)));
         }
-        return Some(term.build_argv(&cwd, Some(&argv)));
     }
     // One restored before and not answered yet is still that terminal.
     if let Some((asking, argv)) = crate::confirm::waiting(client.pid, process) {
@@ -472,25 +475,29 @@ pub fn split_blob_cmdline(argv: Vec<String>) -> Vec<String> {
 /// The session id is recovered from the program's own open files, so several
 /// sessions of the same program in the same directory each come back as
 /// themselves rather than all resuming the newest one.
+///
+/// `None` when its rule says another program has to start it, and there is
+/// nothing to tell that one.
 fn with_resume_args(
     argv: Vec<String>,
     pid: i32,
     cwd: &str,
     process: &dyn ProcessInfoProvider,
     config: &Config,
-) -> Vec<String> {
-    let Some(program) = process.program(pid) else {
-        return argv;
-    };
-    let Some(rule) = config.tui.resume.get(&program) else {
-        return argv;
+) -> Option<Vec<String>> {
+    let Some(rule) = process
+        .program(pid)
+        .and_then(|program| config.tui.resume.get(&program))
+    else {
+        return Some(argv);
     };
 
     // An id read from the program's own open files is exact; a lookup by
     // working directory is the fallback for programs that expose nothing.
     let from_fd = rule.fd_glob.as_ref().and_then(|glob| {
         let open = process.open_files(pid);
-        crate::resume::find_id(glob, open.iter().map(|s| s.as_str()))
+        let id = crate::resume::find_id(glob, open.iter().map(|s| s.as_str()))?;
+        crate::resume::accept_id(&id, IdKind::Text)
     });
     let id = from_fd.or_else(|| {
         if rule.id_command.is_empty() {
@@ -503,7 +510,7 @@ fn with_resume_args(
             .into_iter()
             .map(|a| a.replace("{pid}", &pid.to_string()))
             .collect();
-        crate::resume::run_id_command(&command, ID_COMMAND_TIMEOUT)
+        crate::resume::run_id_command(&command, rule.id_kind, ID_COMMAND_TIMEOUT)
     });
 
     let extra = match id {
@@ -511,15 +518,18 @@ fn with_resume_args(
         None => rule.fallback.clone(),
     };
     if extra.is_empty() {
-        return argv;
+        return rule.program.is_none().then_some(argv);
     }
 
     let mut argv = match &rule.keep_flags {
         Some(keep) => keep_only(argv, keep),
         None => strip_flags(argv, &rule.strip_flags),
     };
+    if let (Some(program), Some(first)) = (&rule.program, argv.first_mut()) {
+        first.clone_from(program);
+    }
     argv.extend(extra);
-    argv
+    Some(argv)
 }
 
 /// The program, then only the flags in `keep` with the value after each.
@@ -530,9 +540,18 @@ fn keep_only(argv: Vec<String>, keep: &[String]) -> Vec<String> {
         if keep.contains(&arg) {
             out.push(arg);
             out.extend(args.next());
+        } else if has_joined_value(&arg, keep) {
+            out.push(arg);
         }
     }
     out
+}
+
+/// Whether `arg` is one of `flags` with its value in the same argument:
+/// `--flag=value`.
+fn has_joined_value(arg: &str, flags: &[String]) -> bool {
+    arg.split_once('=')
+        .is_some_and(|(flag, _)| flag.starts_with('-') && flags.iter().any(|f| f == flag))
 }
 
 /// Drop `flags` from an argv, along with a value following one of them.
@@ -543,6 +562,10 @@ fn strip_flags(argv: Vec<String>, flags: &[String]) -> Vec<String> {
     let mut out = vec![argv[0].clone()];
     let mut i = 1;
     while i < argv.len() {
+        if has_joined_value(&argv[i], flags) {
+            i += 1;
+            continue;
+        }
         if flags.contains(&argv[i]) {
             i += 1;
             if i < argv.len() && !argv[i].starts_with('-') {
@@ -783,7 +806,6 @@ mod tests {
         cfg.tui.resume.insert(
             "myagent".to_string(),
             crate::config::ResumeConfig {
-                fd_glob: None,
                 // Only prints an id when {cwd} arrived as the terminal's
                 // directory, so this proves the substitution too.
                 id_command: vec![
@@ -793,8 +815,7 @@ mod tests {
                 ],
                 args: vec!["resume".to_string(), "{id}".to_string()],
                 fallback: vec!["resume".to_string(), "--last".to_string()],
-                strip_flags: vec![],
-                keep_flags: None,
+                ..Default::default()
             },
         );
         cfg.tui.programs.push("myagent".to_string());
@@ -817,12 +838,10 @@ mod tests {
         cfg.tui.resume.insert(
             "myagent".to_string(),
             crate::config::ResumeConfig {
-                fd_glob: None,
                 id_command: vec!["true".to_string()],
                 args: vec!["resume".to_string(), "{id}".to_string()],
                 fallback: vec!["resume".to_string(), "--last".to_string()],
-                strip_flags: vec![],
-                keep_flags: None,
+                ..Default::default()
             },
         );
         cfg.tui.programs.push("myagent".to_string());
@@ -1331,16 +1350,13 @@ mod tests {
                     c.tui.resume.insert(
                         "myagent".to_string(),
                         crate::config::ResumeConfig {
-                            fd_glob: None,
                             id_command: vec![
                                 "sh".to_string(),
                                 "-c".to_string(),
                                 "[ '{cwd}' = /tmp/x ] && printf %s abc-123".to_string(),
                             ],
                             args: vec!["--session".to_string(), "{id}".to_string()],
-                            fallback: vec![],
-                            strip_flags: vec![],
-                            keep_flags: None,
+                            ..Default::default()
                         },
                     );
                 },
@@ -1655,7 +1671,6 @@ exec_flag = "-e"
         cfg.tui.resume.insert(
             "tmux: client".to_string(),
             crate::config::ResumeConfig {
-                fd_glob: None,
                 // Stands in for asking the server: the session for this pid.
                 id_command: vec![
                     "sh".into(),
@@ -1671,8 +1686,8 @@ exec_flag = "-e"
                     "{id}".into(),
                 ],
                 fallback: vec!["new-session".into()],
-                strip_flags: vec![],
                 keep_flags: Some(vec!["-S".into(), "-L".into(), "-f".into()]),
+                ..Default::default()
             },
         );
         let mut proc = MockProcessInfo::default();
@@ -1747,6 +1762,413 @@ strip_args = ["-Dtmp.session"]
         );
         let argv = relaunch_argv(&client("jetbrains-idea", 50), &proc, &cfg).unwrap();
         assert_eq!(argv, vec!["/opt/idea/bin/idea", "/w/proj"]);
+    }
+
+    /// What an adapter makes of a program, looking at real files: a stand-in
+    /// for its `/proc/12` and one for the home directory. `~` stands for the
+    /// folder both are in, `~cwd` for the program's own.
+    fn adapted(adapter: &str, comm: &str, argv: &[&str], files: &[(&str, &str)]) -> Vec<String> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let cwd = format!("{root}/w.d 100%:it's a+b");
+        std::fs::create_dir(&cwd).unwrap();
+        let fill = |text: &str| {
+            let hex = |c: char| match c {
+                'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' => c.to_string(),
+                _ => format!("%{:02X}", c as u32),
+            };
+            text.replace("~cwd%hex", &cwd.chars().map(hex).collect::<String>())
+                .replace("~cwd%", &cwd.replace(['/', ':'], "%"))
+                .replace("~cwd-", &cwd[1..].replace(['/', ':'], "-"))
+                .replace("~cwd'", &cwd.replace('\'', "''"))
+                .replace("~cwd", &cwd)
+                .replace('~', root)
+        };
+        let run = |script: &str, args: &[&str]| {
+            let done = std::process::Command::new("sh")
+                .args(["-c", script, "sh"])
+                .args(args)
+                .status();
+            assert!(done.unwrap().success(), "{script} {args:?}");
+        };
+        let cmdline = argv.iter().map(|a| format!("{a}\0")).collect::<String>();
+        for (path, content) in [("~/proc/12/cmdline", cmdline.as_str())]
+            .iter()
+            .chain(files)
+        {
+            let (path, content) = (fill(path), fill(content));
+            let path = std::path::Path::new(&path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let shown = path.to_str().unwrap();
+            if shown.contains("/fd/") {
+                std::os::unix::fs::symlink(content, path).unwrap();
+            } else if shown.ends_with(".0") {
+                std::os::unix::net::UnixListener::bind(path).unwrap();
+            } else if shown.ends_with(".db") {
+                run("sqlite3 \"$1\" \"$2\"", &[shown, &content]);
+            } else if shown.contains("/bin/") {
+                // Not written here: another test's child could still have it
+                // open, and then it cannot be started.
+                let write = "printf '#!/bin/sh\n%s\n' \"$2\" > \"$1\" && chmod +x \"$1\"";
+                run(write, &[shown, &content]);
+            } else {
+                std::fs::write(path, content).unwrap();
+            }
+        }
+
+        let user = format!("[adapters]\nenable = [\"{adapter}\"]\n");
+        let mut cfg: Config = toml::from_str(&user).unwrap();
+        let found = crate::adapters::find(&dir.path().join("none"));
+        found.apply(&mut cfg, &toml::from_str(&user).unwrap());
+        for rule in cfg.tui.resume.values_mut() {
+            if rule.id_command.is_empty() {
+                continue;
+            }
+            let path = std::env::var("PATH").unwrap();
+            let there = |a: &String| {
+                a.replace("/proc/", &format!("{root}/proc/"))
+                    .replace("{home}", &format!("{root}/home"))
+            };
+            rule.id_command = ["env".to_string(), format!("PATH={root}/bin:{path}")]
+                .into_iter()
+                .chain(
+                    ["HOME=home", "XDG_RUNTIME_DIR=run"]
+                        .map(|v| v.replace('=', &format!("={root}/"))),
+                )
+                .chain(["DATA", "STATE", "CACHE"].map(|v| format!("XDG_{v}_HOME={root}/{v}")))
+                .chain(rule.id_command.iter().map(there))
+                .collect();
+        }
+        let mut proc = MockProcessInfo::default();
+        proc.add(10, "foot", &["foot"], &cwd);
+        proc.add(12, comm, argv, &cwd).link(10, 12);
+        let all = relaunch_argv(&client("foot", 10), &proc, &cfg).unwrap();
+        assert_eq!(all[..3], ["foot", "-D", &cwd]);
+        all[3..].iter().map(|a| a.replace(root, "~")).collect()
+    }
+
+    #[test]
+    fn every_adapter_that_comes_with_hyprwake_gives_the_command_it_is_for() {
+        if which::which("sqlite3").is_err() {
+            eprintln!("skipped: sqlite3 not installed");
+            return;
+        }
+        type Case<'a> = (
+            &'a str,
+            &'a str,
+            &'a [&'a str],
+            &'a [(&'a str, &'a str)],
+            &'a [&'a str],
+        );
+        let ss = "cat <<'E'
+u_str ESTAB 0      0      /run/zellij/contract_version_1/my work 61 * 62 users:((\"zellij\",pid=9,fd=5))
+u_str ESTAB 0      0                                           * 62 * 61 users:((\"zellij\",pid=12,fd=4))
+E";
+        let cases: &[Case] = &[
+            (
+                "abduco",
+                "abduco",
+                &["abduco", "-c", "my s", "sh", "-l"],
+                &[],
+                &["hyprwake", "confirm", "--", "abduco", "-A", "my s", "sh", "-l"],
+            ),
+            (
+                "aider",
+                "aider",
+                &["/usr/bin/python", "/usr/bin/aider", "--message", "do it", "--model=x"],
+                &[],
+                &["aider", "--model=x", "--restore-chat-history"],
+            ),
+            (
+                "copilot",
+                "node-MainThread",
+                &["node", "/x/bin/copilot", "--model=x", "-i", "do it"],
+                &[
+                    ("~/proc/12/task/12/children", "13 "),
+                    ("~/proc/13/fd/4", "~/home/.copilot/session-state/c-1/inuse.13.hold"),
+                    ("~/home/.copilot/session-state/c-1/events.jsonl", ""),
+                ],
+                &["copilot", "--model=x", "--resume=c-1"],
+            ),
+            (
+                "copilot",
+                "MainThread",
+                &["/x/1.0.112/copilot"],
+                &[
+                    ("~/proc/12/fd/4", "~/home/.copilot/session-state/c-1/inuse.12.hold"),
+                    ("~/home/.copilot/session-state/c-1/events.jsonl", ""),
+                ],
+                &["copilot", "--resume=c-1"],
+            ),
+            (
+                "crush",
+                "crush",
+                &["crush", "-D", "d"],
+                &[
+                    ("~/proc/12/fd/3", "/dev/pts/1"),
+                    ("~/proc/12/fd/7", "~cwd/.crush/crush.db"),
+                    (
+                        "~cwd/.crush/crush.db",
+                        "CREATE TABLE sessions (id, parent_session_id, updated_at);
+                         INSERT INTO sessions VALUES ('old', NULL, 1), ('c-1', NULL, 2),
+                             ('sub', 'c-1', 3);",
+                    ),
+                ],
+                &["crush", "-D", "d", "--session", "c-1"],
+            ),
+            (
+                "dtach",
+                "dtach",
+                &["dtach", "-c", "/my s", "vim", "a b"],
+                &[],
+                &["hyprwake", "confirm", "--", "dtach", "-A", "/my s", "vim", "a b"],
+            ),
+            (
+                "emacsclient",
+                "emacsclient",
+                &["emacsclient", "-t", "a b"],
+                &[],
+                &["emacsclient", "--alternate-editor=", "-t", "a b"],
+            ),
+            ("file-managers", "yazi", &["yazi", "/x"], &[], &["yazi", "."]),
+            (
+                "file-managers",
+                "lf",
+                &["lf", "-config", "c", "/x"],
+                &[],
+                &["lf", "-config", "c", "."],
+            ),
+            (
+                "file-managers",
+                "ranger",
+                &["/usr/bin/python", "/usr/bin/ranger", "--confdir=/c", "/x"],
+                &[],
+                &["ranger", "--confdir=/c", "."],
+            ),
+            (
+                "gemini",
+                "node-MainThread",
+                &["node", "/x/bin/gemini", "-m", "flash", "-i", "do it"],
+                &[
+                    ("~/home/.gemini/tmp/else/.project_root", "~cwd/else"),
+                    ("~/home/.gemini/tmp/w/.project_root", "~cwd"),
+                    (
+                        "~/home/.gemini/tmp/w/chats/session-1.jsonl",
+                        "{\"sessionId\":\"g-1\",\"kind\":\"main\"}\n{\"type\":\"gemini\"}\n",
+                    ),
+                    (
+                        "~/home/.gemini/tmp/w/chats/session-2.jsonl",
+                        "{\"sessionId\":\"g-2\",\"kind\":\"subagent\"}\n{\"type\":\"gemini\"}\n",
+                    ),
+                    (
+                        "~/home/.gemini/tmp/w/chats/session-3.jsonl",
+                        "{\"sessionId\":\"g-3\",\"kind\":\"main\"}\n{\"type\":\"user\"}\n",
+                    ),
+                ],
+                &["gemini", "-m", "flash", "--resume", "g-1"],
+            ),
+            (
+                "goose",
+                "goose",
+                &["goose", "run", "-t", "do it"],
+                &[(
+                    "~/home/.local/share/goose/sessions/sessions.db",
+                    "CREATE TABLE sessions (id, working_dir, session_type, archived_at, updated_at);
+                     INSERT INTO sessions VALUES ('20261230_1', '~cwd'', 'user', NULL, 1),
+                         ('20261230_2', '/else', 'user', NULL, 2),
+                         ('20261230_3', '~cwd'', 'sub_agent', NULL, 3);",
+                )],
+                &[
+                    "goose",
+                    "session",
+                    "--resume",
+                    "--history",
+                    "--session-id",
+                    "20261230_1",
+                ],
+            ),
+            (
+                "grok",
+                "grok",
+                &["grok", "-m", "x", "do it"],
+                &[(
+                    "~/home/.grok/active_sessions.json",
+                    "[\n  {\n    \"session_id\": \"g-0\",\n    \"pid\": 121\n  },\n  \
+                     {\n    \"session_id\": \"g-1\",\n    \"pid\": 12,\n    \"cwd\": \"/w\"\n  }\n]",
+                )],
+                &["grok", "-m", "x", "--resume", "g-1"],
+            ),
+            (
+                "grok",
+                "grok",
+                &["grok"],
+                &[("~/proc/12/fd/9", "~/home/.grok/sessions/%2Fw/g-1/events.jsonl")],
+                &["grok", "--resume", "g-1"],
+            ),
+            (
+                "kakoune",
+                "kak",
+                &["kak", "-s", "work", "a.txt"],
+                &[],
+                &["kak", "a.txt", "-C", "work"],
+            ),
+            (
+                "kimi",
+                "kimi-code",
+                &["kimi-code", "", ""],
+                &[("~/home/.kimi-code/sessions/wd/session_1/presence/12-ab.json", "")],
+                &["kimi", "--session", "session_1"],
+            ),
+            ("micro", "micro", &["micro", "a.txt"], &[], &["micro", "a.txt"]),
+            (
+                "mosh",
+                "mosh-client",
+                &["mosh-client", "-# -p 60001 me@host |", "192.0.2.1", "60001"],
+                &[],
+                &["hyprwake", "confirm", "--", "mosh", "-p", "60001", "me@host"],
+            ),
+            (
+                "nvim-auto-session",
+                "nvim",
+                &["nvim", "a.txt"],
+                &[("~/DATA/nvim/sessions/~cwd%hex.vim", "")],
+                &["nvim", "."],
+            ),
+            (
+                "nvim-persistence",
+                "nvim",
+                &["nvim", "a.txt"],
+                &[("~/STATE/nvim/sessions/~cwd%.vim", "")],
+                &["nvim", "-c", "lua require('persistence').load()"],
+            ),
+            (
+                "nvim-session",
+                "nvim",
+                &["nvim", "-S", "old.vim"],
+                &[("~cwd/Session.vim", "")],
+                &["nvim", "-S", "Session.vim"],
+            ),
+            (
+                "nvim-this-session",
+                "nvim",
+                &["nvim", "-u", "rc", "a.txt"],
+                &[
+                    ("~/proc/12/task/12/children", ""),
+                    ("~/run/nvim.12.0", ""),
+                    ("~/bin/nvim", "[ \"$3\" = '~/run/nvim.12.0' ] && printf '%s' '/s/a\\ b.vim'"),
+                ],
+                &["nvim", "-u", "rc", "-S", "/s/a\\ b.vim"],
+            ),
+            (
+                "oh-my-pi",
+                "omp",
+                &["omp", "--model=x", "do it"],
+                &[
+                    ("~/proc/12/fd/0", "/dev/pts/7"),
+                    (
+                        "~/home/.omp/agent/terminal-sessions/pts-7",
+                        "~cwd\n~/home/.omp/agent/sessions/-w/2026-12-30T19_o-1.jsonl\nfresh\n",
+                    ),
+                    ("~/home/.omp/agent/sessions/-w/2026-12-30T19_o-1.jsonl", ""),
+                ],
+                &["omp", "--model=x", "--resume=o-1"],
+            ),
+            (
+                "pi",
+                "pi",
+                &["pi", "--model", "x", "do it"],
+                &[("~/home/.pi/agent/sessions/--~cwd---/2026-12-30T19_p-1.jsonl", "")],
+                &["pi", "--model", "x", "--session", "p-1"],
+            ),
+            (
+                "qwen",
+                "node-MainThread",
+                &["node", "/x/bin/qwen", "-i", "do it"],
+                &[
+                    ("~/proc/12/task/12/children", ""),
+                    ("~/home/.qwen/sessions/12.json", "{\n  \"pid\": 12,\n  \"sessionId\": \"q-1\"\n}"),
+                    ("~/home/.qwen/projects/w/chats/q-1.jsonl", ""),
+                ],
+                &["qwen", "--resume", "q-1"],
+            ),
+            (
+                "screen",
+                "screen",
+                &["screen", "-S", "work", "vim"],
+                &[],
+                &["screen", "-x", "-R", "work"],
+            ),
+            (
+                "shpool",
+                "shpool",
+                &["shpool", "attach", "work"],
+                &[],
+                &["shpool", "attach", "work"],
+            ),
+            (
+                "ssh",
+                "ssh",
+                &["ssh", "host"],
+                &[],
+                &["hyprwake", "confirm", "--", "ssh", "host"],
+            ),
+            (
+                "tmux",
+                "tmux: client",
+                &["tmux", "attach", "-t", "old"],
+                &[("~/bin/tmux", "printf '11 else\n12 work\n'")],
+                &["tmux", "new-session", "-A", "-s", "work"],
+            ),
+            (
+                "vim-session",
+                "vim",
+                &["vim", "a.txt"],
+                &[("~cwd/Session.vim", "")],
+                &["vim", "a.txt", "-S", "Session.vim"],
+            ),
+            (
+                "zellij",
+                "zellij",
+                &["zellij", "-c", "conf", "-s", "old"],
+                &[("~/bin/ss", ss)],
+                &["zellij", "-c", "conf", "attach", "--create", "my work"],
+            ),
+        ];
+        for (adapter, comm, argv, files, want) in cases {
+            assert_eq!(adapted(adapter, comm, argv, files), *want, "{adapter}");
+            // Nothing to go by is no reason to come back with nonsense.
+            let without = adapted(adapter, comm, argv, &[]);
+            assert!(!without.concat().contains("{id}"), "{adapter}: {without:?}");
+        }
+        let none = std::path::Path::new("/none");
+        for a in crate::adapters::find(none).list(&Config::default()) {
+            assert!(
+                cases.iter().any(|c| c.0 == a.name),
+                "{} is not here",
+                a.name
+            );
+        }
+    }
+
+    #[test]
+    fn a_program_only_another_can_start_comes_back_as_a_shell_without_an_id() {
+        let argv = &["mosh-client", "-# host tmux a |", "192.0.2.1", "60001"];
+        assert!(adapted("mosh", "mosh-client", argv, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_flag_joined_to_its_value_is_kept_and_dropped_like_any_other() {
+        let argv = || ["x", "--model=a", "--resume=b", "--modeling=c", "d"].map(String::from);
+        let flags = |f: &str| vec![f.to_string()];
+        assert_eq!(
+            keep_only(argv().into(), &flags("--model")),
+            ["x", "--model=a"]
+        );
+        assert_eq!(
+            strip_flags(argv().into(), &flags("--resume")),
+            ["x", "--model=a", "--modeling=c", "d"],
+            "and what follows is not its value"
+        );
     }
 
     #[test]

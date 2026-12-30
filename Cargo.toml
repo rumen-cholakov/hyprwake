@@ -25,6 +25,7 @@ which = "8.0"
 thiserror = "2"
 # Post-quantum keys only: no classic X25519, no SSH, no plugins.
 age = { version = "0.13", default-features = false, features = ["armor"] }
+sha2 = "0.11"
 
 [dev-dependencies]
 tempfile = "3"

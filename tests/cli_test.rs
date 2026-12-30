@@ -277,3 +277,33 @@ fn adapters_are_listed_and_off() {
         .success()
         .stdout(contains("off  tmux"));
 }
+
+#[test]
+fn a_strangers_adapter_is_added_only_after_a_yes_and_stays_off() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("theirs.toml");
+    std::fs::write(
+        &file,
+        "[adapter]\nname = \"theirs\"\nversion = 1\n[tui]\nprograms = [\"theirs\"]\n\
+         [tui.resume.theirs]\nid_command = [\"look\", \"{cwd}\"]\nargs = [\"{id}\"]\n",
+    )
+    .unwrap();
+    let add = |answer: &str, more: &[&str]| {
+        let mut cmd = in_home(&dir);
+        cmd.args(["adapters", "add"]).arg(&file).args(more);
+        cmd.write_stdin(answer).assert()
+    };
+    let listed = || in_home(&dir).arg("adapters").assert();
+    for not in ["", "\n", "no\n"] {
+        add(not, &[])
+            .failure()
+            .stdout(contains("look '{cwd}'"))
+            .stderr(contains("nothing was added"));
+    }
+    listed().success().stdout(contains("off  theirs").count(0));
+    add("y\n", &[]).success().stdout(contains("It is off"));
+    listed().success().stdout(contains("off  theirs"));
+    add("", &["--yes"])
+        .success()
+        .stdout(contains("It replaces"));
+}

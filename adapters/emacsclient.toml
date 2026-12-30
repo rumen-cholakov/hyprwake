@@ -1,0 +1,29 @@
+# A terminal frame of an Emacs daemon. After a reboot there may be no daemon
+# yet: with an empty alternate editor emacsclient starts one. Another
+# alternate editor, given on the command line, is your choice and stays.
+# Emacs's own windows need nothing from here.
+# Tested with emacs 31.1.
+[adapter]
+name = "emacsclient"
+version = 1
+description = "Reopen terminal frames of the Emacs daemon, starting it if need be"
+
+[tui]
+programs = ["emacsclient"]
+
+[tui.resume.emacsclient]
+id_kind = "args"
+id_command = ["xargs", "-0", "-a", "/proc/{pid}/cmdline", "sh", "-c", '''
+n=$#
+while [ $n -gt 0 ]; do
+  arg=$1; shift; n=$((n - 1))
+  case $arg in
+    -a | --alternate-editor) [ -z "$1" ] || exit; shift; n=$((n - 1)) ;;
+    --alternate-editor=) ;;
+    -a?* | --alternate-editor=*) exit ;;
+    *) set -- "$@" "$arg" ;;
+  esac
+done
+printf '%s\0' --alternate-editor= "$@"''']
+keep_flags = []
+args = ["{id}"]

@@ -1,0 +1,38 @@
+# GitHub Copilot CLI holds a file in the directory of its session open, so each
+# terminal comes back on its own. Installed with npm it is a script that
+# starts the real program. Installed any other way the kernel only calls it
+# `MainThread`, as it would other programs packed the same way. One of those
+# has no such file and comes back as a shell, as it does without this. So does
+# a Copilot installed that way that nothing was said to yet.
+# Of the command line only the model and the agent are kept, so no prompt is
+# sent again.
+# Tested with copilot 1.0.112, against a stand-in for the AI service.
+[adapter]
+name = "copilot"
+version = 1
+description = "Reopen GitHub Copilot CLI on the session it was in"
+
+[tui]
+programs = ["copilot", "MainThread"]
+
+[tui.resume.copilot]
+id_command = ["sh", "-c", '''
+for pid in "$1" $(cat "/proc/$1/task/"*/children); do
+  for fd in "/proc/$pid/fd/"*; do
+    file=$(readlink "$fd")
+    case $file in */session-state/*/inuse.*) file=${file%/*}; [ -f "$file/events.jsonl" ] && echo "${file##*/}"; exit ;; esac
+  done
+done''', "sh", "{pid}"]
+args = ["--resume={id}"]
+fallback = ["--continue"]
+keep_flags = ["--model", "--agent"]
+
+[tui.resume.MainThread]
+program = "copilot"
+id_command = ["sh", "-c", '''
+for fd in "/proc/$1/fd/"*; do
+  file=$(readlink "$fd")
+  case $file in */session-state/*/inuse.*) file=${file%/*}; [ -f "$file/events.jsonl" ] && echo "${file##*/}"; exit ;; esac
+done''', "sh", "{pid}"]
+args = ["--resume={id}"]
+keep_flags = ["--model", "--agent"]

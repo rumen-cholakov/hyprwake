@@ -104,7 +104,8 @@ never descends into its panes.
 
 `[tui.resume.<program>]` recovers the session a program inside a terminal was
 in, and asks it to reopen it. The key is the program's process name as the
-kernel reports it (`/proc/<pid>/comm`).
+kernel reports it (`/proc/<pid>/comm`), or for a program an interpreter runs
+the name of its script.
 
 - `fd_glob` reads the id out of a path the program holds open. Exact.
 - `id_command` runs a helper that prints the id for a directory. `{cwd}`,
@@ -112,6 +113,22 @@ kernel reports it (`/proc/<pid>/comm`).
   own process id) are substituted. It runs as
   you, at every save, with a 3-second timeout, and the id it prints is checked
   before it reaches a command line.
+- `id_kind` says what may pass for an id. `"token"`, the default, is one word
+  of letters, digits, `-`, `_`, `.` and `:`. `"text"` is one line of anything
+  that does not start with a `-`: a path, a name with spaces. `"args"` is
+  several arguments, each ended by a NUL as in `/proc/<pid>/cmdline`. They all
+  take the place of an `{id}` that is an argument of its own in `args`.
+- `args` is added when there is an id, `fallback` when there is none.
+- `strip_flags` drops flags from the command line first, each with its value.
+  `keep_flags` drops everything but these. Both know `--flag value` and
+  `--flag=value`.
+- `program` starts another program than the one that was running, for a client
+  only its wrapper can start. With neither an id nor a `fallback` the terminal
+  then comes back with its shell.
+
+An id never passes through a shell. It is one argument, or with `"args"`
+several, of what is started, so a path with a `$` or a `;` in it is only a
+path.
 
 **Never write a placeholder inside shell script text.** A directory can be
 named `$(…)`, and a script would run it. Run the helper directly where you
@@ -163,6 +180,27 @@ the program and those flags (each with its value) are kept, and `args` — or
 back to a new session. With a server on another socket (`-S`), point the
 helper at it too, as `tmux -S <path> list-clients …`.
 
+### Reading the program's own command line
+
+Some programs say nowhere what session they are in but on the command line
+they were started with. `xargs` hands that to a script as its arguments, so
+again nothing becomes part of the script. This is the kakoune adapter:
+
+```toml
+[tui.resume.kak]
+id_command = ["xargs", "-0", "-a", "/proc/{pid}/cmdline", "sh", "-c", '''
+while [ $# -gt 0 ]; do
+  case $1 in
+    -[csC]) echo "$2"; exit ;;
+    -[eEfip] | -ui | -debug) shift ;;
+    --) exit ;;
+  esac
+  shift
+done''']
+args = ["-C", "{id}"]
+strip_flags = ["-c", "-s", "-C"]
+```
+
 ## What ships, and why
 
 A shipped default has to keep working across upstream releases nobody here
@@ -176,19 +214,28 @@ with the version recorded.
 | Program | Status | Notes |
 |---|---|---|
 | claude | shipped | `fd_glob` on the per-session directory it holds open; `--continue` fallback. |
-| codex | shipped | `id_command` on its state database; `resume --last` fallback. Fixed in 0.2.0 not to splice the directory into a shell script. |
-| opencode | shipped | Validated against 1.18.32. `id_command` on `~/.local/share/opencode/opencode.db`, no shell. Excludes child sessions, which opencode writes for every subagent run in the parent's directory and which are usually the newest row. `--continue` fallback, which inside a git repository is project-wide rather than per-directory. |
-| crush | recipe | Resumes with `--session <id>`; `crush session last --cwd <dir>` is a candidate lookup. Not shipped: never used on the validation machine, so there are no sessions to check against, and `crush session` talks to a crush server socket — whether a lookup starts one is unconfirmed. |
-| gemini | recipe | A Node program: the kernel calls it `node-MainThread` (Node 26), and since 0.2.0 hyprwake names an interpreted program by its script, so `gemini` in `[tui] programs` finds it and reopens it by name — which survives a mise upgrade moving its install. Not in the defaults, and no resume rule: it resumes by *index* (`--resume 5`), which shifts as sessions are added. |
-| aider, goose, amp | recipe | Not installed on the validation machine. aider (Python, also `python -m aider`) and amp (Node) are found by script name like gemini; add them to `[tui] programs` to have them reopened. |
+| codex | shipped | `id_command` on its state database; `resume --last` fallback. Threads codex started for itself are passed over: those in `thread_spawn_edges` and, since 0.169, those with an `attached_thread_parent_id`. Validated against 0.153.2 and 0.180.0. |
+| opencode | shipped | Validated against 1.18.32 and 2.7.0. `id_command` on `~/.local/share/opencode/opencode.db`: 2.x keeps its sessions in `session_v2` and leaves the old `session` table behind, out of date, so that one counts only where it is alone. Installed with npm or mise, 2.x calls itself `opencode.exe`, which has a rule too. Excludes child sessions, which opencode writes for every subagent run in the parent's directory and which are usually the newest row. `--continue` fallback, which inside a git repository is project-wide rather than per-directory. |
+| grok, qwen, kimi, copilot, oh-my-pi | adapter | Each terminal comes back on its own session: these write down which process is on which, or hold a file of the session open. |
+| crush, pi, goose, gemini | adapter | The newest session of the directory, so two terminals in one directory come back on the same. gemini resumes by the full id of a session. Its help speaks of an index, which would shift as sessions are added. |
+| aider | adapter | Has no sessions. It reads back the conversation it keeps in the directory. |
+| droid, antigravity, amp | none | Which session a running one is in cannot be told from outside, as far as is known. Add them to `[tui] programs` to have them reopened. |
+
+The adapters were tested with the versions their files name, each talking to a
+stand-in for its AI service on the same machine: open, talk, save, kill, and
+open again with what hyprwake made of it. They keep only a few flags of the
+old command line, so that a prompt on it is not sent again.
 
 ### Session managers
 
 | Program | Status | Notes |
 |---|---|---|
 | herdr | shipped | Validated against 0.8.2. Needs nothing: `--session <name>` survives in the client's argv and is replayed, and both `herdr --session <name>` and `herdr session attach <name>` restart a stopped session with its workspaces. |
-| tmux | adapter | Validated against tmux 3.7c in a nested compositor. The client's process name is `tmux: client`, and its server does not survive a reboot, so replaying `tmux attach -t work` would fail and close the terminal. The recipe below asks the server which session the client was on, by its pid, and comes back as `tmux new-session -A -s <name>` — attaching if tmux-resurrect restored the session, creating it otherwise — keeping any `-S`/`-L`/`-f`. Not a default: it changes what a terminal running tmux comes back as. |
-| zellij, screen, abduco | recipe | Not installed on the validation machine. |
+| tmux | adapter | Validated against tmux 3.7c in a nested compositor. The client's process name is `tmux: client`, and its server does not survive a reboot, so replaying `tmux attach -t work` would fail and close the terminal. The recipe above asks the server which session the client was on, by its pid, and comes back as `tmux new-session -A -s <name>` — attaching if tmux-resurrect restored the session, creating it otherwise — keeping any `-S`/`-L`/`-f`. Not a default: it changes what a terminal running tmux comes back as. |
+| zellij | adapter | Tested with 0.45.1 and 0.46.1. Which session the client is on shows in the socket it is connected to (`ss`, from iproute2). Comes back as `zellij attach --create <name>`, which after a reboot resurrects the session, its commands waiting to be run. |
+| screen | adapter | Tested with 5.0.3. Comes back as `screen -x -R <name>`. screen matches a name by its beginning, so `work` can find `work2`. |
+| shpool | adapter | Tested with 0.11.8. Its command line says all there is to say, so it is only started again. |
+| abduco, dtach | adapter | Tested with 0.6 and 0.9. The command of a session that is gone is run again, so they ask first. |
 
 ### Terminals
 
@@ -231,16 +278,32 @@ page instead. Firefox has no equivalent switch — only its
 
 ### Out of scope for 0.2.0
 
-- **Editor sessions.** helix and emacs are reopened at the right directory
-  but not at the right session (desktop.el). For nvim there is an adapter
-  now, `nvim-session`: it opens the `Session.vim` in the directory.
-- **Remote shells and containers.** A terminal running `ssh`, `docker exec`,
-  `distrobox enter` or `toolbox enter` comes back as a local shell where the
-  host shell stood — the remote or container shell is not a descendant of the
-  terminal, so the local directory is what is captured, and it exists.
-  Reconnecting automatically at boot is deliberately not done. The `ssh`
-  adapter puts the question in the terminal instead: nothing connects until
-  you say so.
+- **Remote shells and containers.** A terminal running `ssh`, `mosh`,
+  `docker exec`, `distrobox enter` or `toolbox enter` comes back as a local
+  shell where the host shell stood. The remote or container shell is not a
+  descendant of the terminal, so the local directory is what is captured, and
+  it exists. Reconnecting automatically at boot is deliberately not done. The
+  `ssh` and `mosh` adapters put the question in the terminal instead: nothing
+  connects until you say so.
+- **Viewers.** mpv, zathura and imv have windows of their own and are replayed
+  as they were started, which needs no adapter. They find the place in a file
+  again themselves if their config says so: `save-position-on-quit` for mpv,
+  `continuous-hist-save` for zathura.
+
+### Editors and file managers
+
+| Adapter | What comes back |
+|---|---|
+| `nvim-this-session` | The session file nvim has loaded, asked of the running nvim. Works with `:mksession` and any plugin built on it. |
+| `nvim-auto-session`, `nvim-persistence` | What the plugin saved for the directory. |
+| `nvim-session`, `vim-session` | The `Session.vim` in the directory. |
+| `kakoune` | Windows that shared a session share one again. |
+| `emacsclient` | Terminal frames, starting the daemon if need be. |
+| `file-managers` | yazi, lf and ranger, on the folder they were showing. |
+| `micro` | The files it was started with. |
+
+Only one of the nvim adapters makes sense at a time. helix has no sessions and
+is reopened on its files without an adapter.
 
 ## Adapters
 
@@ -263,9 +326,28 @@ confirm = ["ssh"]
   are there; `[adapters] disable` turns one off. An adapter can name commands
   to run, so a file somebody else could change is not used, and `doctor`
   says so.
+- **Somebody else's** come in with `hyprwake adapters add FILE`. It shows
+  every command the adapter would run, at a save and at a restore, and asks.
+  `--yes` skips the question. The file is copied to the same folder and stays
+  off until named in `[adapters] enable`.
 - **Your config wins** over any adapter.
 
 `hyprwake adapters` lists them all, and which are on.
+
+What you agreed to is written to `adapters.lock` beside the files, as a
+SHA-256 of each. An added file that has changed since is not used, and
+`doctor` says so: look at it, and `hyprwake adapters add` it again. A file
+without an entry in the lock is one of your own.
+
+`add` refuses an adapter that
+
+- puts a placeholder into the text of a script (`sh -c "ls {cwd}"`). As an
+  argument after the script it is fine.
+- has the name of one that comes with hyprwake or of another file.
+- would replace a file of your own.
+
+It fetches nothing. The hash says that a file is the one you agreed to, not
+who wrote it.
 
 ## External providers
 

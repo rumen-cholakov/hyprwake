@@ -1,0 +1,19 @@
+# pi keeps a folder of sessions for each directory. Two terminals in one
+# directory both come back on the newest. Only the choice of model and where
+# the data is are kept of the command line, so no prompt is sent again.
+# Tested with pi 1.12.0, against a stand-in for the AI service.
+[adapter]
+name = "pi"
+version = 1
+description = "Reopen pi on the newest session of its directory"
+
+[tui]
+programs = ["pi"]
+
+[tui.resume.pi]
+id_command = ["sh", "-c", '''
+dir=$(printf %s "${1#/}" | sed 's|[/\\:]|-|g')
+ls -t "$2/.pi/agent/sessions/--$dir--/"*.jsonl | sed -n '1s/.*_\(.*\)\.jsonl$/\1/p' ''', "sh", "{cwd}", "{home}"]
+args = ["--session", "{id}"]
+fallback = ["--continue"]
+keep_flags = ["--provider", "--model", "--models", "--thinking", "--agent-dir", "--session-dir"]

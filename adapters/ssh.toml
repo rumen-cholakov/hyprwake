@@ -1,4 +1,5 @@
 # Reconnecting reaches out to another machine, so it asks first.
+# NOT tested with a real connection: the command line is only started again.
 [adapter]
 name = "ssh"
 version = 1

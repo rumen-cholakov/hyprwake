@@ -1,0 +1,19 @@
+# persistence.nvim (part of LazyVim) saves a session per directory and never
+# loads one unasked, so this asks. Only done where it has saved one: elsewhere
+# nvim keeps the files its command line names. It saves when nvim quits: one
+# that was killed comes back as it was the time before.
+# Tested with nvim 0.12.6 and persistence.nvim of December 2026.
+[adapter]
+name = "nvim-persistence"
+version = 1
+description = "Reopen nvim on the session persistence.nvim saved for its directory"
+
+[tui.resume.nvim]
+id_command = ["sh", "-c", '''
+name=$(printf %s "$1" | sed 's|[\\/:][\\/:]*|%|g')
+sessions=${XDG_STATE_HOME:-$HOME/.local/state}/nvim/sessions
+for file in "$sessions/$name.vim" "$sessions/$name%%"*.vim; do
+  [ -f "$file" ] && echo saved && exit
+done''', "sh", "{cwd}"]
+keep_flags = ["-u"]
+args = ["-c", "lua require('persistence').load()"]

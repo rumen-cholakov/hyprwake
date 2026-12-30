@@ -1,0 +1,19 @@
+# Kimi Code notes which processes are in a session, so each terminal comes
+# back on its own. The kernel calls it `kimi-code`, and it writes over its own
+# command line, so nothing of that is left to keep.
+# Tested with kimi-code 2.12.0, against a stand-in for the AI service.
+[adapter]
+name = "kimi"
+version = 1
+description = "Reopen Kimi Code on the session it was in"
+
+[tui]
+programs = ["kimi-code"]
+
+[tui.resume.kimi-code]
+program = "kimi"
+id_command = ["sh", "-c", '''
+ls -t "$2/.kimi-code/sessions/"*/*/presence/"$1"-*.json | sed -n '1s|.*/\([^/]*\)/presence/.*|\1|p' ''', "sh", "{pid}", "{home}"]
+args = ["--session", "{id}"]
+fallback = ["--continue"]
+keep_flags = []

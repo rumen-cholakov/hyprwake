@@ -1,0 +1,21 @@
+# Qwen Code notes which session each of its processes is on, so each terminal
+# comes back on its own. Of the command line only the model is kept, so no
+# prompt is sent again.
+# Tested with qwen-code 0.25.1, against a stand-in for the AI service.
+[adapter]
+name = "qwen"
+version = 1
+description = "Reopen Qwen Code on the session it was in"
+
+[tui]
+programs = ["qwen"]
+
+[tui.resume.qwen]
+id_command = ["sh", "-c", '''
+for pid in "$1" $(cat "/proc/$1/task/"*/children); do
+  id=$(sed -n 's/^ *"sessionId": *"\([^"]*\)".*/\1/p' "$2/.qwen/sessions/$pid.json")
+  ls "$2/.qwen/projects/"*"/chats/${id:-none}.jsonl" && echo "$id" && exit
+done | tail -n 1''', "sh", "{pid}", "{home}"]
+args = ["--resume", "{id}"]
+fallback = ["--continue"]
+keep_flags = ["-m", "--model"]

@@ -32,6 +32,17 @@
   a login replaced what the one before had left, with the few windows that
   were still open. What a restore put back is now also saved at once.
 
+- **opencode 2.x comes back on its session.** It keeps them in a new table, and
+  calls itself `opencode.exe` when installed with npm or mise.
+- **codex no longer comes back in a thread it started for itself.**
+- `strip_flags` and `keep_flags` also match `--flag=value`, and Python and Node
+  programs started by their own name are reopened by that name.
+- **A closed scratchpad no longer opens at login** because Hyprland 0.57 still
+  counted it as focused, and fullscreen windows stay fullscreen there.
+- **Two monitors with the same serial** are told apart by their ports.
+- **What `save` said is saved survives a power cut** right after it.
+- A window opening while a group is rebuilt no longer ends up in it.
+
 ### New
 
 - **Sway and niri.** Sessions are saved and restored under sway 1.12, with
@@ -68,9 +79,24 @@
 - **Launch commands that hold up.** Flatpak, AppImage and Nix wrappers are
   recognised, and `.desktop` files used when `/proc` says nothing useful.
   `doctor` names windows whose program cannot be found again.
-- **Adapters**: support for more programs as small TOML files, shipped off.
-  `tmux`, `nvim-session` and `ssh` come with it, and your own go in
-  `~/.config/hyprwake/adapters/`.
+- **Adapters**: support for more programs as small TOML files. 27 come with
+  hyprwake, all off until enabled: tmux, zellij, screen, shpool, abduco, dtach,
+  ssh, mosh, nvim (four ways), vim, kakoune, micro, emacsclient, yazi, lf,
+  ranger, and the agents aider, copilot, crush, gemini, goose, grok, kimi,
+  oh-my-pi, pi and qwen. Your own go in `~/.config/hyprwake/adapters/`.
+- **`hyprwake adapters add FILE`** takes in an adapter somebody else wrote. It
+  shows every command it would run and asks. It stays off until enabled, and is
+  not used if the file changes later.
+- **Resume rules can do more**: `id_kind` for ids that are paths, text or
+  several arguments, and `program` to start another program than the one that
+  was running.
+- **What became of each window**: `restore --json` and `open --json` say so, and
+  the exit code is 3 when something did not come back.
+- **Late windows find their place.** One that comes after a restore gave up on
+  it is put there by the watcher. So are the windows of a program that restarts
+  itself, as browsers do to update (`[restore] follow_restarts`).
+- **A fourth restore within five minutes is left to you**, in case something in
+  the session is ending it.
 - **Sessions on other machines.** `hyprwake export` writes a session encrypted
   with age, to post-quantum keys. `import` moves its paths to this home
   directory, shows the commands it would run and asks before storing it.

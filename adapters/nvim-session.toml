@@ -1,5 +1,6 @@
 # For nvim started in a directory where `:mksession` left a Session.vim: opens
 # that instead of whatever the command line named.
+# Tested with nvim 0.12.6.
 [adapter]
 name = "nvim-session"
 version = 1

@@ -1,0 +1,10 @@
+# `shpool attach name` makes the session if a reboot ended it, and always has
+# the name on its command line, so the same command is right as it stands.
+# Tested with shpool 0.11.8.
+[adapter]
+name = "shpool"
+version = 1
+description = "Reattach each terminal to its shpool session, creating it if it is gone"
+
+[tui]
+programs = ["shpool"]
