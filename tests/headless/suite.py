@@ -631,6 +631,127 @@ def contexts():
 
 
 @case
+def contexts_that_are_busy_or_stay():
+    config("[contexts]\nkeep = ['music']\n")
+    launch("music", 5)
+    do("hl.dsp.exec_cmd([[foot --app-id=foot bash -i -c 'sleep 97; exec bash']], { workspace = '5 silent' })")
+    wait("the terminal", lambda: window("foot"))
+    wake("save", "one", "--workspace", "5")
+    launch("other", 6)
+    wake("save", "two", "--workspace", "6")
+    close("other")
+    wake("open", "one")
+    wait("the job", lambda: subprocess.run(["pgrep", "-x", "sleep"], capture_output=True).stdout)
+    out = wake("switch", "two", ok=False)
+    assert "sleep 97 (workspace 5)" in out and sorted(shape()) == ["foot", "music"], out
+    wake("switch", "two", "--force")
+    assert sorted(shape()) == ["music", "other"], shape()
+    wake("switch", "-")
+    assert sorted(shape()) == ["foot", "music"], shape()
+    wake("close")
+    assert list(shape()) == ["music"], "a shell with nothing to do is closed"
+
+
+@case
+def only_some_of_it():
+    config("")
+    tree()
+    launch("else", 4)
+    before = shape()
+    wake("save", "t")
+    close("c", "d", "else")
+    do("hl.dsp.focus({ workspace = '7' })")
+    wake("restore", "t", "--only", "c", "--only", "d")
+    now = shape()
+    del before["else"]
+    same(before)
+    assert next(m for m in ask("monitors") if m["focused"])["activeWorkspace"]["name"] == "7"
+    wake("restore", "t", "--only", "4")
+    assert window("else")["workspace"]["name"] == "4"
+    assert "no window and no workspace called" in wake("restore", "t", "--only", "nope", ok=False)
+
+
+@case
+def a_program_that_says_how():
+    config("")
+    do("""hl.dsp.exec_cmd([[foot --app-id=foot bash -c 'cd /usr; hyprwake resume-with --pid $$ -- agent --resume "x 1"; exec sleep 98']], { workspace = '2 silent' })""")
+    wait("the terminal", lambda: window("foot"))
+
+    def said():
+        wake("save", "t", "--force")
+        return stored("t")["clients"][0]["launch"]["argv"]
+
+    wait("what it said", lambda: said()[-3:] == ["agent", "--resume", "x 1"])
+    assert "/usr" in said(), said()
+    close("foot")
+    launch("foot", 2)
+    assert "agent" not in said(), said()
+
+
+@case
+def a_template_for_a_branch():
+    config("")
+    app = "/run/w/home/app"
+    git = ["git", "-C", app, "-c", "user.name=t", "-c", "user.email=t@t"]
+    for args in (["init", "-qb", "main", app], [*git[1:], "commit", "-qm", "x", "--allow-empty"], [*git[1:], "branch", "fix"]):
+        subprocess.run(["git", *args], check=True)
+    do(f"hl.dsp.exec_cmd([[foot --app-id=foot -D {app}]], {{ workspace = '3 silent' }})")
+    wait("the terminal", lambda: window("foot"))
+    time.sleep(0.3)
+    wake("save", "app", "--workspace", "3", "--project", app)
+    close("foot")
+    assert f"fix would be checked out in {app}-fix" in wake("open", "app", "--branch", "fix", "--dry-run")
+    wake("open", "app", "--branch", "fix")
+
+    def stands():
+        pid = window("foot")["pid"]
+        shells = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split()
+        return shells and os.readlink(f"/proc/{shells[0]}/cwd")
+
+    wait("the shell", lambda: stands() == f"{app}-fix")
+    assert "is no worktree" not in wake("open", "app", "--branch", "nope", ok=False)
+
+
+@case
+def web_apps():
+    """A browser with a web app comes back as both, with its tabs."""
+    if subprocess.run(["which", "chromium"], capture_output=True).returncode:
+        return print("skipped: no chromium")
+    config("[browsers.chromium]\nbinary = 'chromium'\nlocal_state = '/run/w/udd/Local State'\n", patience=15)
+    chromium = ["chromium", "--no-sandbox", "--no-first-run", "--ozone-platform=wayland", "--password-store=basic",
+                "--disable-gpu", "--user-data-dir=/run/w/udd"]
+    os.makedirs("/run/w/udd/Default")
+    with open("/run/w/udd/Default/Preferences", "w") as f:
+        json.dump({"session": {"restore_on_startup": 1}}, f)
+    site = "chrome-mail.example.test__box-Default"
+
+    def browse(*args):
+        subprocess.Popen([*chromium, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def titles():
+        return sorted(c["title"] for c in clients() if c["class"] == "chromium")
+
+    for n in (1, 2):
+        browse("--new-window", f"data:text/html,<title>page {n}</title>")
+        wait("the browser", lambda: len(titles()) == n, 15)
+        time.sleep(0.5)
+    browse("--app=https://mail.example.test/box?x=1")
+    send_to = wait("the web app", lambda: window(site))
+    do(f"hl.dsp.window.move({{ workspace = '4', follow = false, window = 'address:{send_to['address']}' }})")
+    time.sleep(1.5)
+    pages = titles()
+    wake("close", "--all")
+    assert clients() == []
+    argv = {c["class"]: c["launch"]["argv"] for c in stored("latest")["clients"]}[site]
+    assert argv[-2:] == ["--profile-directory=Default", "--app=https://mail.example.test/box"], argv
+    rewrite("latest", lambda c, client: c == "chromium" and client["launch"].update(
+        argv=[a for a in client["launch"]["argv"] if "page" not in a and a != "--new-window"]))
+    wake("restore")
+    wait("both pages", lambda: titles() == pages, 10)
+    assert window(site)["workspace"]["name"] == "4", shape()
+
+
+@case
 def hotplug():
     config("[monitors]\nhotplug = true\n", "debounce_ms = 200\n")
     second_monitor()

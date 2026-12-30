@@ -226,16 +226,26 @@ pub fn plan(
     if opts.layout_only {
         planner.place();
     } else {
-        planner.launches();
+        planner.launches(false);
         planner.profiles();
+        // A browser that a web app has started does not reopen its session.
+        planner.launches(true);
         // Everything not already on screen: windows launched above, and
         // those their programs reopen on their own.
         let expect = (0..session.clients.len())
-            .filter(|i| !planner.open.contains_key(i))
+            .filter(|i| !planner.open.contains_key(i) && opts.wants(&session.clients[*i]))
             .collect();
         planner.steps.push(Step::Sweep { expect });
     }
     if monitors.is_some() {
+        let theirs = |w: &String| {
+            let mut clients = session.clients.iter().filter(|c| opts.wants(c));
+            clients.any(|c| c.workspace.selector() == *w)
+        };
+        let wanted = wanted
+            .iter()
+            .filter(|(w, _)| opts.only.is_empty() || theirs(w));
+        let wanted = wanted.map(|(w, m)| (w.clone(), m.clone())).collect();
         planner.workspaces(&wanted, &placements);
     }
     let after = std::mem::take(&mut planner.after);
@@ -247,7 +257,10 @@ pub fn plan(
             reason: reason.clone(),
         });
     }
-    planner.focus(by_identity.then_some(&placements));
+    // For a few windows of many, you are where you want to be.
+    if opts.only.is_empty() {
+        planner.focus(by_identity.then_some(&placements));
+    }
 
     let launches = planner.steps.iter().filter(|s| s.is_launch()).count();
     RestorePlan {
@@ -561,7 +574,7 @@ impl<'a> Planner<'a> {
         order
     }
 
-    fn launches(&mut self) {
+    fn launches(&mut self, web_apps: bool) {
         let mut previous_tiled: Option<String> = None;
         // Those that wait for one another last, so that they hold up nobody.
         let mut order = self.reading_order();
@@ -571,6 +584,9 @@ impl<'a> Planner<'a> {
         });
         for index in order {
             let client = &self.session.clients[index];
+            if crate::webapp::parse(&client.class).is_some() != web_apps {
+                continue;
+            }
             let workspace = client.workspace.selector();
             if let Some(window) = self.open.get(&index) {
                 self.already_open += 1;
@@ -581,7 +597,7 @@ impl<'a> Planner<'a> {
                 });
                 continue;
             }
-            if !client.launch.spawn {
+            if !client.launch.spawn || !self.opts.wants(client) {
                 continue;
             }
             let (command, call) = self.launch(index);
@@ -615,6 +631,9 @@ impl<'a> Planner<'a> {
         }
         let providers = ProviderSet::from_config(self.config);
         for profile in &self.session.browser_profiles {
+            if !self.opts.wants_profile(profile) {
+                continue;
+            }
             let Some(browser) = providers.browser_for(&profile.class) else {
                 continue;
             };

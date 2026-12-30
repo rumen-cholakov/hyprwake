@@ -24,11 +24,33 @@ pub fn descends(pid: i32, ancestor: i32) -> bool {
     false
 }
 
-fn parent(pid: i32) -> Option<i32> {
+/// The fields of `/proc/<pid>/stat` from the state on.
+fn stat(pid: i32) -> Option<Vec<i64>> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The name before it is in brackets, and can have brackets in it.
     let (_, rest) = stat.rsplit_once(')')?;
-    rest.split_whitespace().nth(1)?.parse().ok()
+    // The state is a letter, and some counters are too large. Nobody asks.
+    let number = |f: &str| f.parse().unwrap_or_default();
+    Some(rest.split_whitespace().map(number).collect())
+}
+
+fn parent(pid: i32) -> Option<i32> {
+    stat(pid)?.get(1).map(|p| *p as i32)
+}
+
+/// When a process began, in clock ticks since the machine did. With its
+/// number it names it for good.
+pub fn started_at(pid: i32) -> Option<u64> {
+    stat(pid)?.get(19).map(|t| *t as u64)
+}
+
+/// Whether a process leads what its terminal is busy with: a command typed
+/// into a shell, or whatever the terminal was opened to run.
+fn leads_in_front(pid: i32) -> bool {
+    stat(pid).is_some_and(|s| {
+        let (group, terminal, in_front) = (s[2], s[4], s[5]);
+        terminal != 0 && group == in_front && group == i64::from(pid)
+    })
 }
 
 pub trait ProcessInfoProvider {
@@ -57,6 +79,20 @@ pub trait ProcessInfoProvider {
     /// Whether a program is there to be run.
     fn can_run(&self, _program: &str) -> bool {
         true
+    }
+    /// The commands of all `.desktop` files.
+    fn desktop_commands(&self) -> Vec<Vec<String>> {
+        vec![]
+    }
+    /// What the terminals under `pid` are busy with: the program in front in
+    /// each, which is the shell itself when nothing runs.
+    fn in_front(&self, _pid: i32) -> Vec<i32> {
+        vec![]
+    }
+    /// What a process under `pid` has said to reopen it with; see
+    /// [`crate::declared`].
+    fn declared(&self, _pid: i32) -> Option<crate::declared::Declared> {
+        None
     }
     /// The command of the `.desktop` file for a window class.
     fn desktop_command(&self, _class: &str) -> Option<Vec<String>> {
@@ -155,6 +191,19 @@ pub fn script_name(argv: &[String]) -> Option<(String, usize)> {
     None
 }
 
+/// Where `.desktop` files are, yours first.
+fn application_dirs() -> Vec<PathBuf> {
+    let data = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+    dirs::data_dir()
+        .into_iter()
+        .chain(data.split(':').map(PathBuf::from))
+        .map(|d| d.join("applications"))
+        .collect()
+}
+
 pub struct RealProcessInfo;
 
 impl ProcessInfoProvider for RealProcessInfo {
@@ -178,17 +227,29 @@ impl ProcessInfoProvider for RealProcessInfo {
         which::which(program).is_ok()
     }
 
+    fn declared(&self, pid: i32) -> Option<crate::declared::Declared> {
+        crate::declared::find(&crate::declared::dir(), pid)
+    }
+
+    fn in_front(&self, pid: i32) -> Vec<i32> {
+        let mut found = Vec::new();
+        let mut queue = self.children(pid);
+        while let Some(at) = queue.pop() {
+            if leads_in_front(at) {
+                found.push(at);
+            } else {
+                queue.extend(self.children(at));
+            }
+        }
+        found
+    }
+
+    fn desktop_commands(&self) -> Vec<Vec<String>> {
+        crate::packaging::desktop_commands(&application_dirs())
+    }
+
     fn desktop_command(&self, class: &str) -> Option<Vec<String>> {
-        let data = std::env::var("XDG_DATA_DIRS")
-            .ok()
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
-        let dirs: Vec<PathBuf> = dirs::data_dir()
-            .into_iter()
-            .chain(data.split(':').map(PathBuf::from))
-            .map(|d| d.join("applications"))
-            .collect();
-        crate::packaging::desktop_command(class, &dirs)
+        crate::packaging::desktop_command(class, &application_dirs())
     }
 
     fn cmdline(&self, pid: i32) -> Option<Vec<String>> {

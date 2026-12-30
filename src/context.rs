@@ -7,7 +7,10 @@
 
 use crate::compositor::Action;
 use crate::compositor::{Compositor, Window};
+use crate::config::Config;
 use crate::logging::log;
+use crate::process::ProcessInfoProvider;
+use crate::provider::{ProviderSet, ProviderSpec};
 use crate::session::{LayoutNode, Session};
 use crate::workspace::WorkspaceRef;
 use std::collections::{HashMap, HashSet};
@@ -15,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const FILE: &str = "context";
+const LAST: &str = "last-context";
 
 /// Whether `text` names this workspace: `3`, `mail`, `name:mail`,
 /// `special:magic`.
@@ -125,6 +129,16 @@ pub fn into_template(mut session: Session, project: &Path, home: &Path) -> Sessi
     session
 }
 
+/// The directory a template was made from, on this machine.
+pub fn project(session: &Session, home: &Path) -> Option<PathBuf> {
+    let made_from = session.project.as_ref()?;
+    Some(
+        made_from
+            .replace("{home}", &home.display().to_string())
+            .into(),
+    )
+}
+
 /// Fill a template's variables in, for `project` or else the directory it
 /// was made from. A session that is no template is left alone, whatever its
 /// command lines look like.
@@ -151,7 +165,17 @@ pub fn current(state_dir: &Path) -> Option<String> {
     Some(name.trim().to_string()).filter(|n| !n.is_empty())
 }
 
+/// The one that was open before, for `hyprwake switch -`.
+pub fn last(state_dir: &Path) -> Option<String> {
+    let name = std::fs::read_to_string(state_dir.join(LAST)).ok()?;
+    Some(name.trim().to_string()).filter(|n| !n.is_empty())
+}
+
 pub fn set_current(state_dir: &Path, name: Option<&str>) {
+    let before = current(state_dir).filter(|before| Some(before.as_str()) != name);
+    if let Some(before) = before {
+        let _ = crate::storage::replace(&state_dir.join(LAST), before.as_bytes());
+    }
     let path: PathBuf = state_dir.join(FILE);
     let done = match name {
         Some(name) => crate::storage::private_dir(state_dir)
@@ -168,11 +192,95 @@ pub fn set_current(state_dir: &Path, name: Option<&str>) {
 
 // ── Closing ────────────────────────────────────────────────────────────────
 
+/// What would be cut off by closing these windows: programs running in their
+/// terminals that a restore would not start again.
+pub fn busy(
+    windows: &[&Window],
+    process: &dyn ProcessInfoProvider,
+    config: &Config,
+) -> Vec<String> {
+    // These carry on without the terminal they are shown in.
+    const DETACH: &[&str] = &[
+        "tmux",
+        "tmux: client",
+        "zellij",
+        "screen",
+        "abduco",
+        "dtach",
+        "shpool",
+    ];
+    let providers = ProviderSet::from_config(config);
+    let (shells, programs) = (config.shells(), config.tui_programs());
+    let mut out = Vec::new();
+    for w in windows {
+        let terminal = matches!(providers.resolve(&w.class).spec, ProviderSpec::Terminal(_));
+        if !terminal || process.declared(w.pid).is_some() {
+            continue;
+        }
+        for pid in process.in_front(w.pid) {
+            let Some(program) = process.program(pid) else {
+                continue;
+            };
+            // Not `bash build.sh`, nor `sh -c …`.
+            let alone =
+                |argv: Vec<String>| argv[1..].iter().all(|a| a.starts_with('-') && a != "-c");
+            let idle = shells.contains(&program) && process.cmdline(pid).is_some_and(alone)
+                || programs.contains(&program)
+                || DETACH.contains(&program.as_str())
+                || crate::confirm::waiting(w.pid, process).is_some();
+            if !idle {
+                let command = process.cmdline(pid).unwrap_or_else(|| vec![program]);
+                let command: String = crate::lua::shell_join(&command).chars().take(60).collect();
+                out.push(format!("{command} (workspace {})", w.workspace.selector()));
+            }
+        }
+    }
+    out
+}
+
+/// End browsers as a whole. Closed one by one, all but the last window are
+/// gone from the session they reopen. Returns the windows of others.
+pub fn end_browsers<'a>(windows: &[&'a Window], config: &Config) -> Vec<&'a Window> {
+    let providers = ProviderSet::from_config(config);
+    let browser =
+        |w: &Window| matches!(providers.resolve(&w.class).spec, ProviderSpec::Chromium(_));
+    let pids: HashSet<i32> = windows
+        .iter()
+        .filter(|w| browser(w))
+        .map(|w| w.pid)
+        .collect();
+    let mut ended = HashSet::new();
+    for pid in pids {
+        // What it does at a logout too: it is a clean end.
+        let asked = std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .status();
+        if asked.is_ok_and(|s| s.success()) {
+            ended.insert(pid);
+        }
+    }
+    windows
+        .iter()
+        .copied()
+        .filter(|w| !ended.contains(&w.pid))
+        .collect()
+}
+
 /// Ask windows to close, as their close button would, and wait for them.
 /// Returns the classes of those still there: a program with something
 /// unsaved asks about it, and that is for you to answer.
 pub fn close(desktop: &dyn Compositor, windows: &[&Window], patience: Duration) -> Vec<String> {
-    for w in windows {
+    ask_and_wait(desktop, windows, windows, patience)
+}
+
+/// Ask only some of them, the others being on their way out already.
+pub fn ask_and_wait(
+    desktop: &dyn Compositor,
+    asked: &[&Window],
+    windows: &[&Window],
+    patience: Duration,
+) -> Vec<String> {
+    for w in asked {
         let asked = desktop.perform(&Action::Close {
             window: w.address.clone(),
         });

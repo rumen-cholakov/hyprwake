@@ -11,7 +11,7 @@ use hyprwake::restore::{prepare, RestoreOptions, RestoreReport};
 use hyprwake::save::{perform_save, SaveOptions};
 use hyprwake::session::{load_session, parse_max_age, save_session, Session, PRERESTORE, PREVIOUS};
 use hyprwake::text::{ago, count};
-use hyprwake::{awaited, context, crashloop, history, notify, runlock, skip, undo};
+use hyprwake::{awaited, context, crashloop, history, notify, runlock, skip, undo, worktree};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -59,6 +59,10 @@ pub struct RestoreArgs {
     /// Open only what is missing, leaving open windows alone
     #[arg(long)]
     missing_only: bool,
+    /// Reopen just this, if it is not open: a window class or a workspace.
+    /// Can be given several times
+    #[arg(long, value_name = "WHAT")]
+    only: Vec<String>,
     /// Launch nothing: put the windows already open back where they were
     #[arg(long, conflicts_with_all = ["missing_only", "force"])]
     layout_only: bool,
@@ -178,10 +182,25 @@ pub fn restore(args: RestoreArgs, config: &Config, dir: &Path, verbose: bool) ->
         dry_run: args.dry_run,
         verbose,
         force: args.force,
-        missing_only: args.missing_only,
+        // A few windows of a session are wanted beside what is open.
+        missing_only: args.missing_only || (!args.only.is_empty() && !args.force),
+        only: args.only,
         layout_only: args.layout_only,
         saved_topology: args.topology == Topology::Saved,
     };
+    if !session.clients.iter().any(|c| opts.wants(c))
+        && !session
+            .browser_profiles
+            .iter()
+            .any(|p| opts.wants_profile(p))
+        && !opts.only.is_empty()
+    {
+        return fail(format!(
+            "'{}' has no window and no workspace called {}.",
+            session.name,
+            opts.only.join(" or ")
+        ));
+    }
     run.go(&session, &opts)
 }
 
@@ -438,11 +457,16 @@ pub fn undo(args: UndoArgs, config: &Config, dir: &Path, verbose: bool) -> ExitC
 
 #[derive(clap::Args)]
 pub struct OpenArgs {
-    /// A session saved with `hyprwake save NAME --workspace …`
+    /// A session saved with `hyprwake save NAME --workspace …`; for `switch`,
+    /// `-` is the one that was open before
     name: String,
     /// The directory `{project}` stands for in a template
     #[arg(long, value_name = "DIR")]
     project: Option<PathBuf>,
+    /// Open a template for a git branch: in the worktree that has it, which is
+    /// made beside the project if there is none
+    #[arg(long, value_name = "NAME")]
+    branch: Option<String>,
     /// Print what would happen, dispatch nothing
     #[arg(short, long)]
     dry_run: bool,
@@ -459,6 +483,29 @@ pub fn open(args: OpenArgs, config: &Config, dir: &Path, verbose: bool) -> ExitC
     let project = match args.project.map(|p| p.canonicalize()).transpose() {
         Ok(project) => project,
         Err(e) => return fail(format!("--project: {e}")),
+    };
+    let project = match (
+        &args.branch,
+        project.or_else(|| context::project(&session, &super::home())),
+    ) {
+        (None, project) => project,
+        (Some(_), None) => {
+            return fail(format!(
+                "'{}' is no template; save one with `hyprwake save NAME --project DIR`.",
+                args.name
+            ))
+        }
+        (Some(branch), Some(project)) => match worktree::for_branch(&project, branch, args.dry_run)
+        {
+            Ok((path, new)) => {
+                if new && !args.json {
+                    let did = if args.dry_run { "would be" } else { "is" };
+                    println!("{branch} {did} checked out in {}", path.display());
+                }
+                Some(path)
+            }
+            Err(e) => return fail(format!("--branch {branch}: {e}")),
+        },
     };
     let session = context::expand(session, project.as_deref(), &super::home());
     let run = Run {
@@ -495,6 +542,9 @@ pub struct CloseArgs {
     /// Leave the stored context as it is, rather than saving it as it is now
     #[arg(long, conflicts_with = "all")]
     discard: bool,
+    /// Even if something is still running in one of its terminals
+    #[arg(short, long)]
+    force: bool,
     /// How long to wait for the windows to go
     #[arg(long, value_name = "SECONDS", default_value_t = 10)]
     timeout: u64,
@@ -513,7 +563,12 @@ pub fn close(args: CloseArgs, config: &Config, dir: &Path) -> ExitCode {
     let Some(name) = args.name.or_else(|| context::current(&state)) else {
         return fail("no context is open; name one, or use --all.");
     };
-    close_context(&name, &live, patience, args.discard, config, dir)
+    let how = How {
+        patience,
+        discard: args.discard,
+        force: args.force,
+    };
+    close_context(&name, &live, &how, config, dir)
 }
 
 fn close_all(live: &[Window], patience: Duration, config: &Config, dir: &Path) -> ExitCode {
@@ -545,17 +600,18 @@ fn close_all(live: &[Window], patience: Duration, config: &Config, dir: &Path) -
             "nothing closed, because the watcher could not be told: {e}"
         ));
     }
-    finish_close(&windows, patience)
+    let others = context::end_browsers(&windows, config);
+    finish_close(&others, &windows, patience)
 }
 
-fn close_context(
-    name: &str,
-    live: &[Window],
+/// How to close a context.
+struct How {
     patience: Duration,
     discard: bool,
-    config: &Config,
-    dir: &Path,
-) -> ExitCode {
+    force: bool,
+}
+
+fn close_context(name: &str, live: &[Window], how: &How, config: &Config, dir: &Path) -> ExitCode {
     let stored = match load_session(name, dir) {
         Ok(stored) => stored,
         Err(e) => return fail(e),
@@ -566,14 +622,22 @@ fn close_context(
              `hyprwake save NAME --workspace N`."
         ));
     }
-    let windows = context::within_scope(&stored, live);
+    let mut windows = context::within_scope(&stored, live);
+    windows.retain(|w| !config.contexts.keep.contains(&w.class));
     if windows.is_empty() {
         println!("Nothing of '{name}' is open.");
         context::set_current(&state_dir(), None);
         return ExitCode::SUCCESS;
     }
+    let busy = context::busy(&windows, &RealProcessInfo, config);
+    if !busy.is_empty() && !how.force {
+        return fail(format!(
+            "nothing closed, because something is still running; --force closes it anyway:\n  {}",
+            busy.join("\n  ")
+        ));
+    }
     // A template describes any project, not the one it was opened for.
-    if !discard && stored.project.is_none() {
+    if !how.discard && stored.project.is_none() {
         let captured =
             hyprwake::capture::capture_session(name, current(), &RealProcessInfo, config);
         let kept = captured
@@ -584,15 +648,15 @@ fn close_context(
             return fail(format!("nothing closed, because saving failed: {e}"));
         }
     }
-    let code = finish_close(&windows, patience);
+    let code = finish_close(&windows, &windows, how.patience);
     if code == ExitCode::SUCCESS {
         context::set_current(&state_dir(), None);
     }
     code
 }
 
-fn finish_close(windows: &[&Window], patience: Duration) -> ExitCode {
-    let left = context::close(current(), windows, patience);
+fn finish_close(asked: &[&Window], windows: &[&Window], patience: Duration) -> ExitCode {
+    let left = context::ask_and_wait(current(), asked, windows, patience);
     println!("Closed {}.", count(windows.len() - left.len(), "window"));
     if left.is_empty() {
         return ExitCode::SUCCESS;
@@ -603,7 +667,26 @@ fn finish_close(windows: &[&Window], patience: Duration) -> ExitCode {
     ))
 }
 
-pub fn switch(args: OpenArgs, config: &Config, dir: &Path, verbose: bool) -> ExitCode {
+#[derive(clap::Args)]
+pub struct SwitchArgs {
+    #[command(flatten)]
+    open: OpenArgs,
+    /// Even if something is still running in a terminal of the open one
+    #[arg(short, long)]
+    force: bool,
+}
+
+pub fn switch(args: SwitchArgs, config: &Config, dir: &Path, verbose: bool) -> ExitCode {
+    let SwitchArgs {
+        open: mut args,
+        force,
+    } = args;
+    if args.name == "-" {
+        match context::last(&state_dir()) {
+            Some(last) => args.name = last,
+            None => return fail("no context was open before this one."),
+        }
+    }
     if !args.dry_run {
         if let Some(open) = context::current(&state_dir()).filter(|c| *c != args.name) {
             // Looked up first: closing one context to find the other does not
@@ -615,7 +698,14 @@ pub fn switch(args: OpenArgs, config: &Config, dir: &Path, verbose: bool) -> Exi
                 Ok(live) => live,
                 Err(e) => return fail(e),
             };
-            let code = close_context(&open, &live, Duration::from_secs(10), false, config, dir);
+            let code = {
+                let how = How {
+                    patience: Duration::from_secs(10),
+                    discard: false,
+                    force,
+                };
+                close_context(&open, &live, &how, config, dir)
+            };
             if code != ExitCode::SUCCESS {
                 return code;
             }
@@ -634,6 +724,7 @@ pub fn pick(menu: Option<String>, config: &Config, dir: &Path, verbose: bool) ->
         OpenArgs {
             name,
             project: None,
+            branch: None,
             dry_run: false,
             json: false,
         },

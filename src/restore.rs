@@ -62,9 +62,26 @@ pub struct RestoreOptions {
     pub missing_only: bool,
     /// Launch nothing: put the windows already open back where they were.
     pub layout_only: bool,
+    /// `--only`: window classes and workspaces to restore, if not all.
+    pub only: Vec<String>,
     /// `--topology saved`: refuse unless every saved monitor is attached,
     /// and match them by identity rather than by connector.
     pub saved_topology: bool,
+}
+
+impl RestoreOptions {
+    pub fn wants(&self, client: &SessionClient) -> bool {
+        self.wants_any(&client.class, &client.workspace)
+    }
+
+    pub fn wants_profile(&self, profile: &crate::session::BrowserProfile) -> bool {
+        self.wants_any(&profile.class, &WorkspaceRef::new(0, &profile.workspace))
+    }
+
+    fn wants_any(&self, class: &str, workspace: &WorkspaceRef) -> bool {
+        let is = |o: &String| o == class || crate::context::names(workspace, o);
+        self.only.is_empty() || self.only.iter().any(is)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -411,6 +428,9 @@ impl<'a> Executor<'a> {
     fn conclude(&mut self) {
         let live = self.windows();
         for (index, saved) in self.session.clients.iter().enumerate() {
+            if !self.opts.wants(saved) {
+                continue;
+            }
             let window = self
                 .paired
                 .get(&index)

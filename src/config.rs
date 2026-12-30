@@ -44,6 +44,17 @@ pub struct Config {
     pub paths: BTreeMap<String, String>,
     #[serde(default)]
     pub share: ShareConfig,
+    #[serde(default)]
+    pub contexts: ContextConfig,
+}
+
+/// Opening and closing groups of windows; see [`crate::context`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContextConfig {
+    /// Window classes that stay open when a context is closed or switched
+    /// away from: a music player, a chat.
+    #[serde(default)]
+    pub keep: Vec<String>,
 }
 
 /// Taking sessions to other machines; see [`crate::share`].
@@ -809,6 +820,7 @@ impl Default for Config {
             adapters: AdapterConfig::default(),
             paths: BTreeMap::new(),
             share: ShareConfig::default(),
+            contexts: ContextConfig::default(),
         }
     }
 }

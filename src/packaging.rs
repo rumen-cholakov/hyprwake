@@ -6,7 +6,7 @@
 //! Nix wrapper the program without the environment the wrapper sets up.
 
 use crate::process::ProcessInfoProvider;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// `argv` as it can be run again, or `None` when nothing is known that could.
 /// `class` is only used to look for a `.desktop` file, when what the process
@@ -41,6 +41,22 @@ pub fn runnable(
             .or(argv)
             .or(silent.then(Vec::new)),
     }
+}
+
+/// A Chromium browser by the script that started it, not the program that one
+/// runs: without what the script sets, the windows of Chromium itself have
+/// another class, and window rules and a restore miss them.
+pub fn by_launcher(
+    mut argv: Vec<String>,
+    pid: i32,
+    process: &dyn ProcessInfoProvider,
+) -> Vec<String> {
+    let script = process.env(pid, "CHROME_WRAPPER");
+    if let (Some(script), Some(program)) = (script.filter(|s| process.can_run(s)), argv.first_mut())
+    {
+        *program = script;
+    }
+    argv
 }
 
 /// Whether a window's process only passes on what X11 programs draw, as
@@ -81,30 +97,38 @@ fn unwrapped(mut argv: Vec<String>, process: &dyn ProcessInfoProvider) -> Vec<St
 /// The command of the `.desktop` file for a window class, from the first of
 /// `dirs` that has one: the file that says so (`StartupWMClass`), or else the
 /// one named after the class.
-pub fn desktop_command(class: &str, dirs: &[std::path::PathBuf]) -> Option<Vec<String>> {
+pub fn desktop_command(class: &str, dirs: &[PathBuf]) -> Option<Vec<String>> {
     let mut by_name = None;
-    for dir in dirs {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.extension().is_none_or(|e| e != "desktop") {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Some(exec) = value(&text, "Exec") else {
-                continue;
-            };
-            if value(&text, "StartupWMClass").is_some_and(|c| c.eq_ignore_ascii_case(class)) {
-                return parse_exec(exec);
-            }
-            let stem = path.file_stem().and_then(|s| s.to_str());
-            if by_name.is_none() && stem.is_some_and(|s| s.eq_ignore_ascii_case(class)) {
-                by_name = parse_exec(exec);
-            }
+    for (path, text) in entries(dirs) {
+        let Some(exec) = value(&text, "Exec") else {
+            continue;
+        };
+        if value(&text, "StartupWMClass").is_some_and(|c| c.eq_ignore_ascii_case(class)) {
+            return parse_exec(exec);
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str());
+        if by_name.is_none() && stem.is_some_and(|s| s.eq_ignore_ascii_case(class)) {
+            by_name = parse_exec(exec);
         }
     }
     by_name
+}
+
+/// The commands of all `.desktop` files in `dirs`.
+pub fn desktop_commands(dirs: &[PathBuf]) -> Vec<Vec<String>> {
+    entries(dirs)
+        .filter_map(|(_, text)| value(&text, "Exec").and_then(parse_exec))
+        .collect()
+}
+
+/// The `.desktop` files in `dirs` and what is in them.
+fn entries(dirs: &[PathBuf]) -> impl Iterator<Item = (PathBuf, String)> + '_ {
+    dirs.iter()
+        .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "desktop"))
+        .filter_map(|path| Some((std::fs::read_to_string(&path).ok()?, path)))
+        .map(|(text, path)| (path, text))
 }
 
 /// A key of the `[Desktop Entry]` section; actions have sections of their own.
@@ -153,7 +177,23 @@ mod tests {
         flatpak: Option<&'static str>,
         runs: Vec<&'static str>,
         desktop: Option<&'static str>,
+        launcher: Option<&'static str>,
         comm: Option<&'static str>,
+    }
+
+    #[test]
+    fn a_browser_is_started_by_its_script() {
+        let argv = || vec!["/usr/lib/chromium/chromium".to_string(), "--x".into()];
+        let started = |runs: &[&'static str]| {
+            let fake = Fake {
+                launcher: Some("/usr/bin/chromium"),
+                runs: runs.to_vec(),
+                ..Default::default()
+            };
+            by_launcher(argv(), 1, &fake).join(" ")
+        };
+        assert_eq!(started(&["/usr/bin/chromium"]), "/usr/bin/chromium --x");
+        assert_eq!(started(&[]), "/usr/lib/chromium/chromium --x", "it is gone");
     }
 
     impl ProcessInfoProvider for Fake {
@@ -176,9 +216,11 @@ mod tests {
             None
         }
         fn env(&self, _: i32, name: &str) -> Option<String> {
-            self.appimage
-                .filter(|_| name == "APPIMAGE")
-                .map(String::from)
+            match name {
+                "APPIMAGE" => self.appimage.map(String::from),
+                "CHROME_WRAPPER" => self.launcher.map(String::from),
+                _ => None,
+            }
         }
         fn flatpak_app(&self, _: i32) -> Option<String> {
             self.flatpak.map(String::from)

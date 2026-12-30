@@ -43,7 +43,7 @@ enum Commands {
     /// Save a context and close its windows
     Close(restore::CloseArgs),
     /// Close the open context and open another
-    Switch(restore::OpenArgs),
+    Switch(restore::SwitchArgs),
     /// Choose a session from a menu and open what is missing of it
     Pick {
         /// A command that reads lines and prints the one chosen
@@ -152,6 +152,15 @@ enum Commands {
         #[command(subcommand)]
         command: Option<providers::AdaptersCommand>,
     },
+    /// Said by a program in a terminal: how to reopen it, while it runs
+    ResumeWith {
+        /// The process that says so (default: the one that runs this)
+        #[arg(long)]
+        pid: Option<i32>,
+        /// The command. None takes back what was said
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
     /// Ask before running a command; what a restored terminal shows
     #[command(hide = true)]
     Confirm {
@@ -186,6 +195,9 @@ pub fn run() -> ExitCode {
     }
     if let Commands::Confirm { command } = &cli.command {
         return fail(hyprwake::confirm::run(command));
+    }
+    if let Commands::ResumeWith { pid, command } = &cli.command {
+        return resume_with(*pid, command);
     }
     if let Commands::Hold { socket } = &cli.command {
         return fail(hyprwake::launcher::hold(socket));
@@ -230,9 +242,23 @@ pub fn run() -> ExitCode {
         Commands::Providers { class } => providers::show(class, config),
         Commands::Doctor { json } => status::doctor(config, dir, json),
         Commands::Adapters { command } => providers::adapters(command, config),
-        Commands::Confirm { .. } | Commands::Hold { .. } | Commands::Completions { .. } => {
-            unreachable!("handled above")
-        }
+        Commands::Confirm { .. }
+        | Commands::Hold { .. }
+        | Commands::ResumeWith { .. }
+        | Commands::Completions { .. } => unreachable!("handled above"),
+    }
+}
+
+fn resume_with(pid: Option<i32>, command: &[String]) -> ExitCode {
+    let pid = pid.unwrap_or_else(|| std::os::unix::process::parent_id() as i32);
+    let cwd = std::env::current_dir().map(|d| d.display().to_string());
+    let said = cwd.and_then(|cwd| {
+        let dir = hyprwake::declared::dir();
+        hyprwake::declared::declare(&dir, pid, &cwd, command.to_vec())
+    });
+    match said {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(e),
     }
 }
 

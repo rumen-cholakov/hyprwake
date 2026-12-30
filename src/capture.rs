@@ -93,7 +93,10 @@ pub fn capture_session(
             continue;
         };
 
-        let first_of_process = if crate::packaging::draws_for_others(raw.pid, process) {
+        let first_of_process = if crate::webapp::parse(&raw.class).is_some() {
+            // Its process is the browser's, which does not bring it back.
+            true
+        } else if crate::packaging::draws_for_others(raw.pid, process) {
             seen_x11.insert(raw.class.clone())
         } else {
             seen_pids.insert(raw.pid)
@@ -310,9 +313,25 @@ fn launch_argv(
     resolution: &Resolution<'_>,
 ) -> Option<Launch> {
     let plain = |argv| Launch { argv, state: None };
+    if let (Some(app), crate::provider::Match::Generic) =
+        (crate::webapp::parse(&client.class), &resolution.matched)
+    {
+        let browser = process.cmdline(client.pid).map(split_blob_cmdline);
+        let browser = crate::packaging::runnable(browser, client.pid, &client.class, process)?;
+        let browser = crate::packaging::by_launcher(browser, client.pid, process);
+        return Some(plain(app.command(browser, &process.desktop_commands())));
+    }
     match resolution.spec {
         ProviderSpec::Terminal(term) => terminal_argv(client, process, config, term).map(plain),
-        ProviderSpec::Chromium(_) | ProviderSpec::Firefox(_) | ProviderSpec::Command(_) => {
+        ProviderSpec::Chromium(_) => {
+            let command = resolution.command();
+            let argv = replayed_argv(client, process, &command)?;
+            Some(plain(match command.binary {
+                Some(_) => argv,
+                None => crate::packaging::by_launcher(argv, client.pid, process),
+            }))
+        }
+        ProviderSpec::Firefox(_) | ProviderSpec::Command(_) => {
             replayed_argv(client, process, &resolution.command()).map(plain)
         }
         ProviderSpec::External(external) => {
@@ -372,6 +391,16 @@ fn terminal_argv(
 ) -> Option<Vec<String>> {
     let home = home_dir();
 
+    if let Some(said) = process.declared(client.pid) {
+        let name = std::path::Path::new(&said.argv[0]).file_name();
+        let asks = |p: &String| name.is_some_and(|n| n == p.as_str());
+        let argv = if config.tui.confirm.iter().any(asks) {
+            crate::confirm::asking(said.argv)
+        } else {
+            said.argv
+        };
+        return Some(term.build_argv(&said.cwd, Some(&argv)));
+    }
     if let Some(tui) =
         process.find_descendant(client.pid, &config.tui_programs(), PROCESS_SEARCH_DEPTH)
     {
