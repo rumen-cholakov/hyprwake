@@ -191,9 +191,13 @@ pub trait Compositor {
     fn tiling(&self) -> Tiling {
         Tiling::default()
     }
-    /// Told before anything is launched which monitor each workspace belongs
-    /// on, for a compositor that can be prepared for that.
-    fn expect(&self, _homes: &[(String, String)]) {}
+    /// What someone who types `text` for a workspace means by it.
+    fn workspace(&self, text: &str) -> String {
+        text.to_string()
+    }
+    /// Told before anything is launched which workspaces are coming, in their
+    /// order, and the monitor each belongs on if that is attached.
+    fn expect(&self, _homes: &[(String, Option<String>)]) {}
     fn perform(&self, action: &Action) -> Asked<()>;
     /// An action as the compositor's own command line takes it, for
     /// `--dry-run`.
@@ -256,9 +260,11 @@ pub fn timed_out(e: &std::io::Error) -> bool {
 /// More than one can seem to be running: variables of an earlier login stay
 /// in the systemd user manager. Then the desktop's own name decides.
 pub fn current() -> &'static (dyn Compositor + Sync) {
-    let backends: [(bool, &'static (dyn Compositor + Sync)); 2] = [
+    let hyprland = crate::hyprland::instance().is_some();
+    let backends: [(bool, &'static (dyn Compositor + Sync)); 3] = [
         (crate::sway::is_running(), &crate::sway::Sway),
-        (true, &crate::hyprland::Hyprland),
+        (crate::niri::is_running(), &crate::niri::Niri),
+        (hyprland, &crate::hyprland::Hyprland),
     ];
     let named = |variable: &str| {
         let value = std::env::var(variable).unwrap_or_default().to_lowercase();
@@ -271,12 +277,23 @@ pub fn current() -> &'static (dyn Compositor + Sync) {
         return chosen;
     }
     let running: Vec<_> = backends.iter().filter(|(is, _)| *is).collect();
-    if running.len() > 1 && crate::hyprland::instance().is_some() {
+    if running.len() > 1 {
         if let Some(desktop) = named("XDG_CURRENT_DESKTOP") {
             return desktop;
         }
     }
-    running[0].1
+    running
+        .first()
+        .map_or(&crate::hyprland::Hyprland, |(_, c)| *c)
+}
+
+/// Names one run of a compositor by its socket: the file names the process,
+/// and its age tells one process with that number from another.
+pub fn socket_age(path: &std::path::Path) -> Option<String> {
+    let made = std::fs::metadata(path).ok()?.modified().ok()?;
+    let made = made.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let name = path.file_name()?.to_string_lossy();
+    Some(format!("{name}-{}", made.as_secs()))
 }
 
 // ── Arrangements ───────────────────────────────────────────────────────────
@@ -317,6 +334,9 @@ pub struct Column<T> {
     pub share: f32,
     /// Top to bottom.
     pub tiles: Vec<T>,
+    /// What part of the column each of them takes, or nothing where that is
+    /// not known.
+    pub heights: Vec<f32>,
 }
 
 impl<T> Split<T> {
@@ -392,9 +412,18 @@ impl<T> Arrangement<T> {
             Arrangement::Columns(columns) => {
                 let kept: Vec<Column<U>> = columns
                     .iter()
-                    .map(|c| Column {
-                        share: c.share,
-                        tiles: c.tiles.iter().filter_map(&mut f).collect(),
+                    .map(|c| {
+                        let tiles: Vec<U> = c.tiles.iter().filter_map(&mut f).collect();
+                        Column {
+                            share: c.share,
+                            // Without one, the others share the room anew.
+                            heights: if tiles.len() == c.tiles.len() {
+                                c.heights.clone()
+                            } else {
+                                vec![]
+                            },
+                            tiles,
+                        }
                     })
                     .filter(|c| !c.tiles.is_empty())
                     .collect();
@@ -431,9 +460,13 @@ pub fn alike<T: PartialEq>(a: &Arrangement<T>, b: &Arrangement<T>, tolerance: f3
         }
         (Arrangement::Columns(a), Arrangement::Columns(b)) => {
             a.len() == b.len()
-                && a.iter()
-                    .zip(b)
-                    .all(|(a, b)| a.tiles == b.tiles && close(a.share, b.share))
+                && a.iter().zip(b).all(|(a, b)| {
+                    let told = !a.heights.is_empty() && !b.heights.is_empty();
+                    let mut heights = a.heights.iter().zip(&b.heights);
+                    a.tiles == b.tiles
+                        && close(a.share, b.share)
+                        && (!told || heights.all(|(a, b)| close(*a, *b)))
+                })
         }
         _ => false,
     }

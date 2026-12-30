@@ -278,6 +278,7 @@ mod tests {
             workspaces: vec![],
             created_at: Utc::now(),
             hyprland_version: "0.56.2".to_string(),
+            compositor: None,
             monitors: vec![],
             clients: (0..windows)
                 .map(|i| SessionClient {

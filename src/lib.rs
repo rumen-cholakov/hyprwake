@@ -20,6 +20,7 @@ pub mod layout;
 pub mod logging;
 pub mod lua;
 pub mod matching;
+pub mod niri;
 pub mod notify;
 pub mod omarchy;
 pub mod packaging;

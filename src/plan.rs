@@ -343,8 +343,9 @@ impl<'a> Planner<'a> {
                 Err(reason) => self.steps.push(Step::LayoutSkipped { workspace, reason }),
                 Ok(Some((windows, clients))) => {
                     self.arranged.insert(workspace.clone());
-                    if windows == 1 {
-                        // It has the workspace to itself either way.
+                    if windows == 1 && ws.columns.is_empty() {
+                        // It has the workspace to itself either way. A
+                        // column has a width of its own even then.
                         continue;
                     }
                     self.after.push(Step::Arrange {
@@ -982,6 +983,7 @@ mod tests {
             name: "t".to_string(),
             created_at: chrono::Utc::now(),
             hyprland_version: String::new(),
+            compositor: None,
             monitors: vec![],
             workspaces: vec![],
             clients,

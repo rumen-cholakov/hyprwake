@@ -11,6 +11,11 @@
     "name": { "type": "string", "minLength": 1, "maxLength": 128 },
     "created_at": { "type": "string", "format": "date-time" },
     "hyprland_version": { "type": "string" },
+    "compositor": {
+      "type": "object",
+      "required": ["name"],
+      "properties": { "name": { "type": "string" }, "version": { "type": "string" } }
+    },
     "instance": { "type": "string" },
     "scope": { "type": "array", "items": { "type": "string" } },
     "project": { "type": "string" },
@@ -60,7 +65,8 @@
       "required": ["width", "clients"],
       "properties": {
         "width": { "type": "number", "minimum": 0, "maximum": 1 },
-        "clients": { "type": "array", "minItems": 1, "items": { "type": "integer", "minimum": 0 } }
+        "clients": { "type": "array", "minItems": 1, "items": { "type": "integer", "minimum": 0 } },
+        "heights": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 1 } }
       }
     },
     "layout_node": {

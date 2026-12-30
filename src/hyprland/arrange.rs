@@ -386,6 +386,7 @@ mod tests {
     fn columns_of_several_windows_are_put_together() {
         let column = |share, tiles: &[&str]| Column {
             share,
+            heights: vec![],
             tiles: tiles.iter().map(|w| w.to_string()).collect(),
         };
         let single = Arrangement::Columns(vec![column(0.3, &["a"]), column(0.7, &["b"])]);

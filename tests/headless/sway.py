@@ -167,6 +167,7 @@ def round_trip():
     assert "1 workspace layout put back" in out, out
     same(before)
     assert focused() == "front", focused()
+    assert not [n["marks"] for n, _, _ in walk(msg("-t", "get_tree")) if n["marks"]], "marks left on windows"
 
 
 @case

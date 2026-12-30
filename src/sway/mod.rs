@@ -235,14 +235,8 @@ impl Compositor for Sway {
         Ok(format!("{}.{}.{}", v.major, v.minor, v.patch))
     }
 
-    /// The socket names the process, and its age tells one process with that
-    /// number from another.
     fn instance(&self) -> Option<String> {
-        let path = ipc::socket()?;
-        let made = std::fs::metadata(&path).ok()?.modified().ok()?;
-        let made = made.duration_since(std::time::UNIX_EPOCH).ok()?;
-        let name = path.file_name()?.to_string_lossy();
-        Some(format!("{name}-{}", made.as_secs()))
+        crate::compositor::socket_age(&ipc::socket()?)
     }
 
     fn windows(&self) -> Asked<Vec<Window>> {
@@ -264,8 +258,9 @@ impl Compositor for Sway {
         )
     }
 
-    fn expect(&self, homes: &[(String, String)]) {
+    fn expect(&self, homes: &[(String, Option<String>)]) {
         for (workspace, monitor) in homes {
+            let Some(monitor) = monitor else { continue };
             let _ = ipc::run(&format!(
                 "workspace {} output {}",
                 named(workspace),

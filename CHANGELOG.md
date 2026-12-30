@@ -34,9 +34,12 @@
 
 ### New
 
-- **Sway.** Sessions are saved and restored under sway 1.12 as well, with
-  splits, tabs, floating windows, the scratchpad and workspaces on their
-  outputs. Everything else works the same.
+- **Sway and niri.** Sessions are saved and restored under sway 1.12, with
+  splits, tabs, floating windows and the scratchpad, and under niri 26.04,
+  with columns, their widths and heights, floating and fullscreen windows and
+  the order of workspaces. Everything else works the same. niri opens a window
+  in front of you before it can be moved to its place, and does not say which
+  columns show tabs, so those come back stacked.
 - **`restore --layout-only`** puts the windows already open back where they
   were and launches nothing.
 - **Workspaces are tiled in one step.** Windows are launched together and,

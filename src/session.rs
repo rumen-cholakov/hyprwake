@@ -23,7 +23,13 @@ pub struct Session {
     pub created_by: String,
     pub name: String,
     pub created_at: DateTime<Utc>,
+    /// The compositor's version. Builds up to 0.2 require it by this name.
+    #[serde(default)]
     pub hyprland_version: String,
+    /// The compositor it was taken in. Absent up to 0.2, which knew only
+    /// Hyprland.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compositor: Option<Origin>,
     /// The compositor run it was taken in. A snapshot from another run is
     /// the desktop as an earlier login left it, which the first save of this
     /// one must not destroy. Absent before 0.3.
@@ -54,6 +60,14 @@ pub struct Session {
     /// loaded. Support bundles and `doctor` want the on-disk answer.
     #[serde(skip)]
     pub loaded_from: Option<u32>,
+}
+
+/// A compositor, by name and version.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Origin {
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
 }
 
 fn schema_v1() -> u32 {
@@ -160,6 +174,9 @@ pub struct LayoutColumn {
     pub width: f32,
     /// Its windows, top to bottom, as a tree's leaves name them.
     pub clients: Vec<usize>,
+    /// The share of the column each window takes, where the compositor says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heights: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -572,6 +589,7 @@ pub mod testing {
             workspaces: vec![],
             created_at: Utc::now(),
             hyprland_version: "0.56.2".to_string(),
+            compositor: None,
             monitors: vec![],
             clients: classes.iter().map(|c| client(c)).collect(),
             browser_profiles: vec![],

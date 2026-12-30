@@ -27,8 +27,8 @@ before sharing one.
 
 [session.schema.json](session.schema.json) is the same thing as a JSON Schema,
 for tools that read or write sessions. A test holds it against what is
-written. It is not frozen yet: placement that only Hyprland has is still to
-move into a section of its own (docs/ROADMAP.md, Phase 3).
+written. Nothing in it belongs to one compositor: a session saved in one can be
+restored in another, as far as that one can do the same things.
 
 The external provider contract (`docs/PROVIDERS.md`) is versioned separately,
 by its own `contract` number.
@@ -43,7 +43,8 @@ by its own `contract` number.
 | `created_by` | string | v2 | The hyprwake version that wrote it; empty after migrating a v1 snapshot. |
 | `name` | string | v1 | The session's name; also the file name. |
 | `created_at` | RFC 3339 timestamp | v1 | When it was saved, UTC. |
-| `hyprland_version` | string | v1 | The compositor that was running. |
+| `compositor` | `{"name": "niri", "version": "26.04"}` | v2, after 0.2.0 | The compositor that was running. Absent up to 0.2.0, which only knew Hyprland. |
+| `hyprland_version` | string | v1 | The version of that compositor, whichever it was; 0.2.0 and older need it by this name. |
 | `instance` | string | v2, after 0.2.0 | Which run of the compositor: tells this login's session from the last one's. Absent when unknown. |
 | `scope` | [string] | v2, after 0.2.0 | The workspaces a context is limited to. Absent for a whole desktop. |
 | `project` | string | v2, after 0.2.0 | The directory a template was made from; `{project}` in its paths stands for whichever one it is opened for. |
@@ -73,7 +74,7 @@ by its own `contract` number.
 | `monitor` | string | v2 | The connector it was on. |
 | `layout` | LayoutNode \| null | v2 | The split tree its tiled windows were in, read back from their geometry. `null` when none could be read, or `[restore] layout = "off"`. |
 | `columns` | [LayoutColumn] | v2, after 0.2.0 | On a scrolling workspace, its columns, left to right, instead of a tree. Absent otherwise. |
-| `layout_kind` | string \| null | v2 | `dwindle`, or `master-left`, `master-right`, `master-top`, `master-bottom`, or `scrolling` (after 0.2.0). `null` for a layout that is not read (centred master, a plugin's). |
+| `layout_kind` | string \| null | v2 | `dwindle`, or `master-left`, `master-right`, `master-top`, `master-bottom`, or, after 0.2.0, `scrolling` (Hyprland, niri) or `tree` (sway). `null` for a layout that is not read (centred master, a plugin's). |
 | `layout_confidence` | number \| null | v2 | 0.0–1.0: how cleanly the windows tiled the workspace. `0.0` when no tree was read. `best-effort` restores rebuild trees at or above `layout_min_confidence`. |
 
 ### LayoutNode
@@ -90,7 +91,8 @@ Tagged by `node`:
 ### LayoutColumn
 
 `{"width": 0.5, "clients": [3, 4]}` — its width as a share of the screen's,
-and its windows top to bottom, named as a tree's leaves are.
+and its windows top to bottom, named as a tree's leaves are. niri also says how
+the windows share the column: `"heights": [0.3, 0.7]`, absent otherwise.
 
 ### Client
 

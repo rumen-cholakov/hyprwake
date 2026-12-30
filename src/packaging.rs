@@ -17,6 +17,9 @@ pub fn runnable(
     class: &str,
     process: &dyn ProcessInfoProvider,
 ) -> Option<Vec<String>> {
+    if draws_for_others(pid, process) {
+        return process.desktop_command(class);
+    }
     if let Some(app) = process.flatpak_app(pid) {
         return Some(vec!["flatpak".into(), "run".into(), app]);
     }
@@ -38,6 +41,15 @@ pub fn runnable(
             .or(argv)
             .or(silent.then(Vec::new)),
     }
+}
+
+/// Whether a window's process only passes on what X11 programs draw, as
+/// niri's does. Which program that is, nobody says.
+pub fn draws_for_others(pid: i32, process: &dyn ProcessInfoProvider) -> bool {
+    // The kernel keeps 15 characters of a name.
+    process
+        .comm(pid)
+        .is_some_and(|name| "xwayland-satellite".starts_with(&name) && name.len() == 15)
 }
 
 /// The image itself, not the mount it runs from.
@@ -141,6 +153,7 @@ mod tests {
         flatpak: Option<&'static str>,
         runs: Vec<&'static str>,
         desktop: Option<&'static str>,
+        comm: Option<&'static str>,
     }
 
     impl ProcessInfoProvider for Fake {
@@ -151,7 +164,7 @@ mod tests {
             None
         }
         fn comm(&self, _: i32) -> Option<String> {
-            None
+            self.comm.map(String::from)
         }
         fn children(&self, _: i32) -> Vec<i32> {
             vec![]
@@ -193,6 +206,19 @@ mod tests {
             run(&["/app/bin/gimp-3.0"], fake),
             ["flatpak", "run", "org.gimp.GIMP"]
         );
+    }
+
+    #[test]
+    fn an_x11_program_behind_a_bridge_is_run_by_its_desktop_file() {
+        let bridge = |desktop| Fake {
+            comm: Some("xwayland-satell"),
+            runs: vec!["xwayland-satellite"],
+            desktop,
+            ..Default::default()
+        };
+        assert_eq!(run(&["xwayland-satellite"], bridge(Some("gimp"))), ["gimp"]);
+        let argv = Some(vec!["xwayland-satellite".to_string()]);
+        assert_eq!(runnable(argv, 1, "x", &bridge(None)), None);
     }
 
     #[test]

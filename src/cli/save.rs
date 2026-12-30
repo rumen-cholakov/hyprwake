@@ -60,7 +60,12 @@ pub fn save(args: SaveArgs, config: &Config, dir: &Path, verbose: bool) -> ExitC
         Err(e) => return fail(format!("save failed: {e}")),
     };
     if !args.workspaces.is_empty() {
-        session = context::scoped(session, &args.workspaces);
+        let meant: Vec<String> = args
+            .workspaces
+            .iter()
+            .map(|w| current().workspace(w))
+            .collect();
+        session = context::scoped(session, &meant);
         if session.clients.is_empty() {
             return fail(format!(
                 "nothing is open on workspace {}",

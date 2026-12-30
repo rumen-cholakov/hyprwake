@@ -369,18 +369,7 @@ impl<'a> Executor<'a> {
     }
 
     fn run(mut self) -> RestoreReport {
-        let homes: Vec<(String, String)> = self
-            .plan
-            .steps
-            .iter()
-            .filter_map(|step| match step {
-                Step::MoveWorkspace {
-                    workspace, monitor, ..
-                } => Some((workspace.clone(), monitor.clone())),
-                _ => None,
-            })
-            .collect();
-        self.desktop.expect(&homes);
+        self.desktop.expect(&self.homes());
         self.outputs = self.desktop.outputs().unwrap_or_default();
         let moves = |s: &Step| matches!(s, Step::Sweep { .. } | Step::MoveWorkspace { .. });
         let moved = self.plan.steps.iter().rposition(moves);
@@ -393,6 +382,32 @@ impl<'a> Executor<'a> {
             }
         }
         self.report
+    }
+
+    /// The saved workspaces in their order, each with the monitor it is to be
+    /// on.
+    fn homes(&self) -> Vec<(String, Option<String>)> {
+        let home = |workspace: &str| {
+            self.plan.steps.iter().find_map(|step| match step {
+                Step::MoveWorkspace {
+                    workspace: w,
+                    monitor,
+                    ..
+                } if w == workspace => Some(monitor.clone()),
+                _ => None,
+            })
+        };
+        let mut homes: Vec<(String, Option<String>)> = Vec::new();
+        let recorded = self.session.workspaces.iter().map(|w| &w.workspace);
+        // An 0.1.x snapshot has no list of them.
+        for workspace in recorded.chain(self.session.clients.iter().map(|c| &c.workspace)) {
+            let selector = workspace.selector();
+            if !homes.iter().any(|(w, _)| *w == selector) {
+                let monitor = home(&selector);
+                homes.push((selector, monitor));
+            }
+        }
+        homes
     }
 
     fn step(&mut self, step: &Step) {
@@ -693,7 +708,9 @@ impl<'a> Executor<'a> {
             }
             some => some,
         });
-        let Some(there) = there.filter(|t| t.tiles().len() > 1) else {
+        let alone =
+            |t: &Arrangement<String>| t.tiles().len() == 1 && !matches!(t, Arrangement::Columns(_));
+        let Some(there) = there.filter(|t| !alone(t)) else {
             return self.note(format!(
                 "layout: workspace {workspace} not rebuilt: its windows are not open"
             ));
@@ -991,7 +1008,8 @@ impl<'a> Executor<'a> {
             saved.class, window.address
         ));
         for tag in &window.tags {
-            if let Some(mark) = tag.strip_suffix('*').filter(|t| t.starts_with(MARK)) {
+            // Hyprland adds the `*`.
+            if let Some(mark) = Some(tag.trim_end_matches('*')).filter(|t| t.starts_with(MARK)) {
                 let _ = self.desktop.perform(&Action::Unmark {
                     window: window.address.clone(),
                     mark: mark.to_string(),
@@ -1373,6 +1391,7 @@ mod tests {
             workspaces: vec![],
             created_at: Utc::now(),
             hyprland_version: "0.56.2".to_string(),
+            compositor: None,
             monitors: vec![],
             clients,
             browser_profiles: vec![],

@@ -92,6 +92,7 @@ fn everything() -> Value {
     json!({
         "schema_version": 2, "created_by": "0.3.0", "name": "thesis",
         "created_at": "2026-12-22T12:00:00Z", "hyprland_version": "0.56.2",
+        "compositor": {"name": "Hyprland", "version": "0.56.2"},
         "instance": "abc_1", "scope": ["3"], "project": "{home}/Work/thesis",
         "monitors": [{
             "name": "eDP-1", "width": 1920, "height": 1200, "transform": 0,
@@ -105,7 +106,7 @@ fn everything() -> Value {
             "layout_kind": "dwindle", "layout_confidence": 1.0
         }, {
             "workspace": {"id": 4, "name": "4"}, "monitor": "eDP-1", "layout": null,
-            "columns": [{"width": 0.5, "clients": [0]}, {"width": 0.75, "clients": [1]}],
+            "columns": [{"width": 0.5, "clients": [0]}, {"width": 0.75, "clients": [1], "heights": [1.0]}],
             "layout_kind": "scrolling", "layout_confidence": 1.0
         }],
         "clients": [client(0), client(1)],

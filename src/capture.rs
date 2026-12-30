@@ -59,6 +59,7 @@ pub fn capture_session(
 
     let mut clients = Vec::new();
     let mut seen_pids = HashSet::new();
+    let mut seen_x11 = HashSet::new();
 
     for raw in &raw_clients {
         if !raw.is_restorable() || config.is_ignored(&raw.class) {
@@ -68,10 +69,20 @@ pub fn capture_session(
         let Some(Launch { argv, state }) = launch_argv(raw, process, config, &resolution) else {
             // No argv means the process vanished between the query and the
             // read, or it is not ours to relaunch.
+            if crate::packaging::draws_for_others(raw.pid, process) {
+                crate::logging::log(format!(
+                    "not saved: {} is an X11 program, and no .desktop file says how to start it",
+                    raw.class
+                ));
+            }
             continue;
         };
 
-        let first_of_process = seen_pids.insert(raw.pid);
+        let first_of_process = if crate::packaging::draws_for_others(raw.pid, process) {
+            seen_x11.insert(raw.class.clone())
+        } else {
+            seen_pids.insert(raw.pid)
+        };
         let spawn =
             first_of_process && resolution.spawn && !profile_driven.contains(raw.class.as_str());
 
@@ -144,6 +155,10 @@ pub fn capture_session(
         loaded_from: None,
         name: name.to_string(),
         created_at: Utc::now(),
+        compositor: Some(session::Origin {
+            name: desktop.name().to_string(),
+            version: version.clone(),
+        }),
         hyprland_version: version,
         workspaces: workspaces_of(&clients, &raw_clients, &raw_monitors, layout.as_ref()),
         monitors,

@@ -291,6 +291,7 @@ pub fn infer_columns(
                 LayoutColumn {
                     width: (share.clamp(0.1, 1.0) * 1000.0).round() / 1000.0,
                     clients: column.into_iter().map(|(i, _)| i).collect(),
+                    heights: vec![],
                 }
             })
             .collect(),
@@ -745,6 +746,7 @@ pub fn saved(ws: &Workspace) -> Option<Arrangement<usize>> {
                 .map(|c| Column {
                     share: c.width,
                     tiles: c.clients.clone(),
+                    heights: c.heights.clone(),
                 })
                 .collect(),
         ));
@@ -768,6 +770,7 @@ impl Reading {
                     .map(|c| LayoutColumn {
                         width: c.share,
                         clients: c.tiles,
+                        heights: c.heights,
                     })
                     .collect();
             }

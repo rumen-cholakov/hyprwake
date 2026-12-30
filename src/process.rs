@@ -8,6 +8,29 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+/// Whether a process is `ancestor` or was started below it.
+pub fn descends(pid: i32, ancestor: i32) -> bool {
+    let mut at = pid;
+    // Deeper than any real tree, in case processes change under the walk.
+    for _ in 0..64 {
+        if at == ancestor {
+            return true;
+        }
+        match parent(at) {
+            Some(up) if up > 1 => at = up,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn parent(pid: i32) -> Option<i32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name before it is in brackets, and can have brackets in it.
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
 pub trait ProcessInfoProvider {
     /// Full argv of a process, or `None` when it is gone or unreadable.
     fn cmdline(&self, pid: i32) -> Option<Vec<String>>;
@@ -312,6 +335,15 @@ pub mod mock {
 mod tests {
     use super::mock::MockProcessInfo;
     use super::*;
+
+    #[test]
+    fn a_process_descends_from_its_parents_and_not_from_others() {
+        let me = std::process::id() as i32;
+        let up = parent(me).unwrap();
+        assert!(descends(me, me) && descends(me, up));
+        assert!(!descends(up, me));
+        assert!(!descends(me, -5) && !descends(0, 7));
+    }
 
     fn names(list: &[&str]) -> BTreeSet<String> {
         list.iter().map(|s| s.to_string()).collect()
