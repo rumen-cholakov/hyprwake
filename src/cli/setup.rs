@@ -1,6 +1,7 @@
 //! `config`, `install`, `uninstall`, `autosave`: what wires hyprwake into a
 //! desktop.
 
+use hyprwake::compositor::current;
 use hyprwake::config::{config_path, sessions_dir, Config};
 use hyprwake::text::count;
 use hyprwake::{autosave, omarchy, service};
@@ -261,9 +262,10 @@ pub fn install(max_age: &str) -> ExitCode {
 
     if !omarchy::is_omarchy() {
         println!();
+        let desktop = current();
         println!("This is not an Omarchy system, so there are no hooks to install.");
-        println!("Add this to your Hyprland startup instead:\n");
-        println!("{}", omarchy::autostart_snippet(max_age));
+        println!("Add this to your {} startup instead:\n", desktop.name());
+        println!("{}", desktop.startup(&hyprwake::systemd::binary(), max_age));
         return ExitCode::SUCCESS;
     }
     let Some(hooks) = omarchy::hooks_dir() else {

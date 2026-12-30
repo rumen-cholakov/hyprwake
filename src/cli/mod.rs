@@ -146,6 +146,9 @@ enum Commands {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Wait to be told what to run; what a compositor starts for a restore
+    #[command(hide = true)]
+    Hold { socket: PathBuf },
     /// Check what would be saved and restored right now
     Doctor {
         /// Emit checks as JSON for scripts and compatibility reports
@@ -171,6 +174,9 @@ pub fn run() -> ExitCode {
     }
     if let Commands::Confirm { command } = &cli.command {
         return fail(hyprwake::confirm::run(command));
+    }
+    if let Commands::Hold { socket } = &cli.command {
+        return fail(hyprwake::launcher::hold(socket));
     }
     let config = load_config();
     let config = &config;
@@ -208,7 +214,9 @@ pub fn run() -> ExitCode {
         Commands::Providers { class } => providers::show(class, config),
         Commands::Doctor { json } => status::doctor(config, dir, json),
         Commands::Adapters => providers::adapters(config),
-        Commands::Confirm { .. } | Commands::Completions { .. } => unreachable!("handled above"),
+        Commands::Confirm { .. } | Commands::Hold { .. } | Commands::Completions { .. } => {
+            unreachable!("handled above")
+        }
     }
 }
 

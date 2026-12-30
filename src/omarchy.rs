@@ -119,8 +119,7 @@ fn set_executable(path: &Path) -> std::io::Result<()> {
 }
 
 /// What to add to a plain Hyprland setup that has no hook system.
-pub fn autostart_snippet(max_age: &str) -> String {
-    let bin = crate::systemd::binary();
+pub fn autostart_snippet(bin: &str, max_age: &str) -> String {
     format!(
         "-- ~/.config/hypr/autostart.lua\n\
          hl.on(\"hyprland.start\", function()\n\
@@ -216,7 +215,7 @@ mod tests {
 
     #[test]
     fn the_autostart_snippet_uses_the_lua_api() {
-        let snippet = autostart_snippet("7d");
+        let snippet = autostart_snippet("hyprwake", "7d");
         assert!(snippet.contains("hl.on(\"hyprland.start\""));
         assert!(snippet.contains("restore --max-age 7d"));
         assert!(snippet.contains("watch"));

@@ -19,7 +19,7 @@
 use crate::compositor::{alike, Action, Arrangement, Geometry};
 use crate::compositor::{Compositor, CompositorError, Window};
 use crate::config::Config;
-use crate::layout::{self, Tiling};
+use crate::layout;
 use crate::logging::log;
 use crate::lua::shell_join;
 pub use crate::plan::RestorePlan;
@@ -367,6 +367,18 @@ impl<'a> Executor<'a> {
     }
 
     fn run(mut self) -> RestoreReport {
+        let homes: Vec<(String, String)> = self
+            .plan
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::MoveWorkspace {
+                    workspace, monitor, ..
+                } => Some((workspace.clone(), monitor.clone())),
+                _ => None,
+            })
+            .collect();
+        self.desktop.expect(&homes);
         for (n, step) in self.plan.steps.iter().enumerate() {
             if !self.done.contains(&n) {
                 self.step(step);
@@ -624,9 +636,8 @@ impl<'a> Executor<'a> {
             format!(" without {}, which did not open", absent.join(", "))
         };
 
-        let tiling = self.desktop.tiling();
         let kind = saved.layout_kind.as_deref().unwrap_or_default();
-        let result = match self.standing(&there, saved, &tiling) {
+        let result = match self.standing(&there, saved) {
             Err(why) => Err(why),
             Ok(Some(now)) if alike(&there, &now, 0.01) => {
                 return self.detail(|| format!("layout on workspace {workspace} already as saved"))
@@ -636,7 +647,7 @@ impl<'a> Executor<'a> {
                     "layout: tiling workspace {workspace} as {kind} with {} tiles",
                     there.tiles().len()
                 ));
-                self.tile(workspace, &there, saved, &tiling)
+                self.tile(workspace, &there, saved)
             }
         };
         match result {
@@ -661,7 +672,6 @@ impl<'a> Executor<'a> {
         workspace: &str,
         wanted: &Arrangement<String>,
         saved: &crate::session::Workspace,
-        tiling: &Tiling,
     ) -> Result<(), String> {
         let mut problem = String::new();
         for carefully in [false, true] {
@@ -673,7 +683,7 @@ impl<'a> Executor<'a> {
             if let Err(e) = asked {
                 problem = format!("the compositor refused: {e}");
             } else {
-                match self.standing(wanted, saved, tiling)? {
+                match self.standing(wanted, saved)? {
                     Some(now) if alike(wanted, &now, 0.03) => return Ok(()),
                     // What was asked for is done; the rest is a matter of
                     // sizes some window insists on.
@@ -709,9 +719,11 @@ impl<'a> Executor<'a> {
         &self,
         wanted: &Arrangement<String>,
         saved: &crate::session::Workspace,
-        tiling: &Tiling,
     ) -> Result<Option<Arrangement<String>>, String> {
         let kind = saved.layout_kind.as_deref().unwrap_or_default();
+        // Asked anew every time: some compositors answer with how things are
+        // rather than with how to read them.
+        let tiling = self.desktop.tiling();
         tiling.suits(&saved.workspace, kind)?;
         let live = self
             .desktop

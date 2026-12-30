@@ -1,5 +1,7 @@
 #!/bin/bash
-# run.sh [case...]: hyprwake against a real Hyprland that nobody can see.
+# run.sh [case...]: hyprwake against a real compositor that nobody can see.
+# Hyprland by default; the cases called sway_… run against sway. Without
+# arguments, every case for Hyprland; `run.sh sway` is every one for sway.
 #
 # Each case gets a compositor of its own, a few at a time. Needs Hyprland,
 # cage, bubblewrap, foot, python and a C compiler. HEADLESS_EXTRA may name an
@@ -9,11 +11,14 @@ cd "$(dirname "$0")/../.." || exit 1
 : "${HEADLESS_BIN:=$PWD/target/debug}"
 export HEADLESS_BIN HEADLESS_EXTRA
 out=$(mktemp -d "${TMPDIR:-/tmp}/hyprwake-headless.XXXXXX")
+cases=("$@")
 [ $# -gt 0 ] || mapfile -t cases < <(python3 -I tests/headless/suite.py --list)
-[ $# -gt 0 ] && cases=("$@")
+[ "$*" = sway ] && mapfile -t cases < <(python3 -I tests/headless/sway.py --list)
 one() {
-  timeout -k 2 "${HEADLESS_TIMEOUT:-60}" tests/headless/box.sh "$out/$1" \
-    /run/hl/up.sh python3 -I /run/hl/suite.py "$1" >"$out/$1.txt" 2>&1
+  up=up.sh suite=suite.py extra=$HEADLESS_EXTRA
+  case $1 in sway_*) up=sway.sh suite=sway.py extra=${HEADLESS_SWAY:-$extra} ;; esac
+  timeout -k 2 "${HEADLESS_TIMEOUT:-60}" env HEADLESS_EXTRA="$extra" tests/headless/box.sh "$out/$1" \
+    /run/hl/$up python3 -I /run/hl/$suite "$1" >"$out/$1.txt" 2>&1
   code=$?
   if [ $code = 0 ]; then echo "ok    $1"; else echo "FAIL  $1 ($code)"; tail -${HEADLESS_TAIL:-40} "$out/$1.txt" | sed 's/^/      /'; fi
   return $code

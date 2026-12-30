@@ -165,6 +165,9 @@ pub trait Compositor {
     fn tiling(&self) -> Tiling {
         Tiling::default()
     }
+    /// Told before anything is launched which monitor each workspace belongs
+    /// on, for a compositor that can be prepared for that.
+    fn expect(&self, _homes: &[(String, String)]) {}
     fn perform(&self, action: &Action) -> Asked<()>;
     /// An action as the compositor's own command line takes it, for
     /// `--dry-run`.
@@ -181,6 +184,11 @@ pub trait Compositor {
     /// What there is to say about an error that is not one window's fault.
     fn explain(&self, _error: &CompositorError) -> Option<&'static str> {
         None
+    }
+    /// What to add to its configuration to have the session restored at
+    /// login.
+    fn startup(&self, binary: &str, max_age: &str) -> String {
+        crate::omarchy::autostart_snippet(binary, max_age)
     }
     /// What `doctor` should know about this compositor and its settings.
     fn checks(&self, _config: &Config) -> Vec<Check> {
@@ -218,9 +226,31 @@ pub fn timed_out(e: &std::io::Error) -> bool {
 
 /// The compositor this process runs under. Hyprland where there is none, so
 /// that what is missing has a name.
+///
+/// More than one can seem to be running: variables of an earlier login stay
+/// in the systemd user manager. Then the desktop's own name decides.
 pub fn current() -> &'static (dyn Compositor + Sync) {
-    static HYPRLAND: crate::hyprland::Hyprland = crate::hyprland::Hyprland;
-    &HYPRLAND
+    let backends: [(bool, &'static (dyn Compositor + Sync)); 2] = [
+        (crate::sway::is_running(), &crate::sway::Sway),
+        (true, &crate::hyprland::Hyprland),
+    ];
+    let named = |variable: &str| {
+        let value = std::env::var(variable).unwrap_or_default().to_lowercase();
+        let here = |(_, c): &&(bool, &'static (dyn Compositor + Sync))| {
+            value.split(':').any(|n| n == c.name().to_lowercase())
+        };
+        backends.iter().find(here).map(|(_, c)| *c)
+    };
+    if let Some(chosen) = named("HYPRWAKE_COMPOSITOR") {
+        return chosen;
+    }
+    let running: Vec<_> = backends.iter().filter(|(is, _)| *is).collect();
+    if running.len() > 1 && crate::hyprland::instance().is_some() {
+        if let Some(desktop) = named("XDG_CURRENT_DESKTOP") {
+            return desktop;
+        }
+    }
+    running[0].1
 }
 
 // ── Arrangements ───────────────────────────────────────────────────────────
