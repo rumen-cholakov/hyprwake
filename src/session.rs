@@ -39,11 +39,8 @@ pub struct Session {
     pub project: Option<String>,
     #[serde(default)]
     pub monitors: Vec<Monitor>,
-    /// One entry per workspace present in the snapshot.
-    ///
-    /// Carries the inferred split tree once layout inference lands; until
-    /// then it records which monitor each workspace was on, which is the
-    /// half of the answer that does not need inference.
+    /// One entry per workspace present in the snapshot: its monitor, and how
+    /// its windows were tiled.
     #[serde(default)]
     pub workspaces: Vec<Workspace>,
     pub clients: Vec<SessionClient>,
@@ -119,9 +116,13 @@ pub struct Workspace {
     /// order.
     #[serde(default)]
     pub layout: Option<LayoutNode>,
-    /// `"dwindle"`, or `"master-<side>"` with the side the masters were on
-    /// (`left`, `right`, `top`, `bottom`). Absent for a layout inference
-    /// does not understand.
+    /// The columns of a scrolling workspace, left to right. It has these
+    /// instead of a tree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<LayoutColumn>,
+    /// `"dwindle"`, `"master-<side>"` with the side the masters were on
+    /// (`left`, `right`, `top`, `bottom`), or `"scrolling"`. Absent for a
+    /// layout inference does not understand.
     #[serde(default)]
     pub layout_kind: Option<String>,
     /// 0.0–1.0: how cleanly the windows tiled the workspace. 1.0 is a clean
@@ -134,7 +135,8 @@ pub struct Workspace {
 ///
 /// The inference that produces one lives in `layout.rs`; the type lives here
 /// because it is part of the on-disk schema and has to version with it.
-/// `Leaf` is an index into the session's `clients`. A `Split` divides its box
+/// `Leaf` is an index into the session's `clients`; of a window group, which
+/// is one tile, it is the first tab's. A `Split` divides its box
 /// along `axis` — `Horizontal` puts `a` left of `b`, `Vertical` puts `a`
 /// above `b` — and `ratio` is the share of the box `a` takes, 0.0–1.0.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -149,6 +151,15 @@ pub enum LayoutNode {
         a: Box<LayoutNode>,
         b: Box<LayoutNode>,
     },
+}
+
+/// One column of a scrolling workspace.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayoutColumn {
+    /// Its width as a share of the screen's, 0.0–1.0.
+    pub width: f32,
+    /// Its windows, top to bottom, as a tree's leaves name them.
+    pub clients: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +209,9 @@ pub struct SessionClient {
     /// Its place in that group, 0 first, as the group bar orders them.
     #[serde(default)]
     pub group_position: Option<u32>,
+    /// Whether it was the tab its group showed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_shown: bool,
     /// What else is known about the window, for diagnosis.
     ///
     /// Every field is optional by design: a `None` is better than a wrong
@@ -535,6 +549,7 @@ pub mod testing {
             focus_history_id: 0,
             group: None,
             group_position: None,
+            group_shown: false,
             identity: Identity::default(),
             launch: LaunchInfo {
                 argv: vec![class.to_string()],
@@ -799,6 +814,7 @@ mod tests {
             workspace: WorkspaceRef::new(1, "1"),
             monitor: "eDP-1".to_string(),
             layout: None,
+            columns: vec![],
             layout_kind: None,
             layout_confidence: None,
         }];

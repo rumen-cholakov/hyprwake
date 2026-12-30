@@ -4,8 +4,8 @@ use crate::browsers;
 use crate::config::LayoutMode;
 use crate::config::{Config, TerminalConfig};
 use crate::external::{self, ExternalConfig};
-use crate::hyprctl::{HyprClient, HyprctlClient, HyprctlError};
-use crate::layout::{self, LayoutOptions, Rect};
+use crate::hyprctl::{HyprClient, HyprMonitor, HyprctlClient, HyprctlError};
+use crate::layout::{self, LayoutOptions};
 use crate::process::ProcessInfoProvider;
 use crate::provider::{CommandConfig, ProviderSet, ProviderSpec, Resolution};
 use crate::session::{
@@ -99,6 +99,7 @@ pub fn capture_session(
                 .then(|| raw.grouped.iter().position(|a| a == &raw.address))
                 .flatten()
                 .map(|p| p as u32),
+            group_shown: group_ids.contains_key(&raw.address) && raw.visible,
             // Recorded so a support report can say what each window was;
             // matching does not use them. On real windows they are the same
             // for every window of a class, so they could not separate
@@ -146,7 +147,7 @@ pub fn capture_session(
         name: name.to_string(),
         created_at: Utc::now(),
         hyprland_version: version,
-        workspaces: workspaces_of(&clients, layout.as_ref()),
+        workspaces: workspaces_of(&clients, &raw_clients, &raw_monitors, layout.as_ref()),
         monitors,
         clients,
         browser_profiles,
@@ -160,73 +161,57 @@ pub fn capture_session(
 /// workspaces`, so a workspace with no windows produces no entry — there is
 /// nothing to restore onto it.
 ///
-/// With `layout`, each workspace also gets the split tree its tiled windows
-/// were in, the layout kind and how confident the inference was. A tree is
-/// recorded whatever the restore mode; whether it is replayed is restore's
-/// decision.
-fn workspaces_of(clients: &[SessionClient], layout: Option<&LayoutOptions>) -> Vec<Workspace> {
+/// With `layout`, each workspace also gets how its windows were tiled, the
+/// layout kind and how confident the reading was. It is recorded whatever
+/// the restore mode; whether it is rebuilt is restore's decision.
+fn workspaces_of(
+    clients: &[SessionClient],
+    live: &[HyprClient],
+    monitors: &[HyprMonitor],
+    layout: Option<&LayoutOptions>,
+) -> Vec<Workspace> {
     let mut seen: Vec<Workspace> = Vec::new();
     for client in clients {
-        if seen
-            .iter()
-            .any(|w| w.workspace.selector() == client.workspace.selector())
-        {
+        if seen.iter().any(|w| w.workspace.same(&client.workspace)) {
             continue;
         }
         seen.push(Workspace {
             workspace: client.workspace.clone(),
             monitor: client.monitor.clone(),
             layout: None,
+            columns: vec![],
             layout_kind: None,
             layout_confidence: None,
         });
     }
-    if let Some(opts) = layout {
-        for ws in &mut seen {
-            infer_workspace(ws, clients, opts);
+    let Some(opts) = layout else {
+        return seen;
+    };
+    for ws in &mut seen {
+        let here: Vec<(usize, &HyprClient)> = clients
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.workspace.same(&ws.workspace))
+            .filter_map(|(i, c)| Some((i, live.iter().find(|w| w.address == c.address)?)))
+            .collect();
+        let monitor = monitors.iter().find(|m| m.name == ws.monitor);
+        let Some(reading) = layout::read(&ws.workspace, &here, monitor, opts) else {
+            continue;
+        };
+        if !reading.notes.is_empty() {
+            crate::logging::log(format!(
+                "layout: workspace {} at confidence {:.2}: {}",
+                ws.workspace.selector(),
+                reading.confidence,
+                reading.notes.join("; ")
+            ));
         }
+        ws.layout = reading.tree;
+        ws.columns = reading.columns;
+        ws.layout_kind = reading.kind;
+        ws.layout_confidence = Some(reading.confidence);
     }
     seen
-}
-
-fn infer_workspace(ws: &mut Workspace, clients: &[SessionClient], opts: &LayoutOptions) {
-    let tiled: Vec<(usize, &SessionClient)> = clients
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.workspace.same(&ws.workspace) && !c.floating)
-        .collect();
-    if tiled.is_empty() {
-        return;
-    }
-    ws.layout_kind = opts.kind();
-    // A fullscreen window covers its tile, and a group shows one member's
-    // rectangle for all of them: neither says where it sits in the tree.
-    if tiled
-        .iter()
-        .any(|(_, c)| c.fullscreen > 0 || c.group.is_some())
-    {
-        ws.layout_confidence = Some(0.0);
-        return;
-    }
-    let rects: Vec<(usize, Rect)> = tiled
-        .iter()
-        .map(|(i, c)| (*i, Rect::new(c.at, c.size)))
-        .collect();
-    match layout::infer(&rects, opts) {
-        Some(inferred) => {
-            if !inferred.notes.is_empty() {
-                crate::logging::log(format!(
-                    "layout: workspace {} at confidence {:.2}: {}",
-                    ws.workspace.selector(),
-                    inferred.confidence,
-                    inferred.notes.join("; ")
-                ));
-            }
-            ws.layout = Some(inferred.tree);
-            ws.layout_confidence = Some(inferred.confidence);
-        }
-        None => ws.layout_confidence = Some(0.0),
-    }
 }
 
 /// Assign a stable index to each window group, keyed by window address.
@@ -638,6 +623,8 @@ mod tests {
             pid,
             mapped: true,
             grouped: vec![],
+            visible: true,
+            tags: vec![],
         }
     }
 

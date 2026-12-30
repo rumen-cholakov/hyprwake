@@ -8,7 +8,9 @@
 //! A restore polls while windows map, and the watcher saves on every change,
 //! so both feel it.
 
-use crate::compositor::{Action, Direction};
+mod arrange;
+
+use crate::compositor::Action;
 use crate::lua::{lua_long_str, lua_str};
 use crate::workspace::WorkspaceRef;
 use serde::{Deserialize, Serialize};
@@ -51,6 +53,12 @@ pub struct HyprClient {
     /// not grouped.
     #[serde(default)]
     pub grouped: Vec<String>,
+    /// Whether it is the one its group shows; so is any window in no group.
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    /// Its tags. One given by a rule, as at launch, ends in `*`.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -97,10 +105,25 @@ pub struct HyprMonitor {
     pub x: i32,
     #[serde(default)]
     pub y: i32,
+    /// What bars keep of it: left, top, right, bottom.
+    #[serde(default)]
+    pub reserved: [i32; 4],
 }
 
 fn default_scale() -> f32 {
     1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HyprWorkspace {
+    pub id: i32,
+    pub name: String,
+    #[serde(default)]
+    pub monitor: String,
+    /// The layout it is tiled with, which can be another than
+    /// `general:layout`. Empty before Hyprland 0.54.
+    #[serde(default, rename = "tiledLayout")]
+    pub tiled_layout: String,
 }
 
 // ── Error type ─────────────────────────────────────────────────────────────
@@ -119,6 +142,8 @@ pub enum HyprctlError {
     },
     #[error("dispatch rejected: {0}")]
     DispatchRejected(String),
+    #[error("{0}")]
+    ScriptFailed(String),
     #[error("JSON parse error: {0}")]
     ParseError(#[from] serde_json::Error),
     #[error("IO error: {0}")]
@@ -130,11 +155,28 @@ pub enum HyprctlError {
 pub trait HyprctlClient {
     fn get_clients(&self) -> Result<Vec<HyprClient>, HyprctlError>;
     fn get_monitors(&self) -> Result<Vec<HyprMonitor>, HyprctlError>;
+    /// The workspaces there are, or none where that cannot be asked.
+    fn get_workspaces(&self) -> Vec<HyprWorkspace> {
+        Vec::new()
+    }
     /// Send one dispatcher call, verbatim. [`perform`](Self::perform) is the
     /// way in; this is what a test double records.
     fn dispatch(&self, call: &str) -> Result<(), HyprctlError>;
+    /// Run a script inside the compositor, all in one go.
+    fn eval(&self, script: &str) -> Result<(), HyprctlError> {
+        self.dispatch(script)
+    }
     fn perform(&self, action: &Action) -> Result<(), HyprctlError> {
-        self.dispatch(&call(action))
+        match action {
+            Action::Group { .. } | Action::Arrange { .. } => {
+                let done = self.eval(&call(action));
+                if done.is_err() {
+                    let _ = self.eval(arrange::RECOVER);
+                }
+                done
+            }
+            _ => self.dispatch(&call(action)),
+        }
     }
     fn get_hyprland_version(&self) -> Result<String, HyprctlError>;
     /// Which run of the compositor this is: the same string for as long as
@@ -158,7 +200,8 @@ pub trait HyprctlClient {
 
 // ── Dispatcher syntax ──────────────────────────────────────────────────────
 
-/// How Hyprland's Lua dispatchers spell an [`Action`].
+/// How Hyprland's Lua dispatchers spell an [`Action`], or the script that
+/// carries it out.
 pub fn call(action: &Action) -> String {
     let window = |address: &str| lua_str(&format!("address:{address}"));
     match action {
@@ -167,6 +210,7 @@ pub fn call(action: &Action) -> String {
             workspace,
             float,
             pinned,
+            mark,
         } => {
             let mut rules = vec![format!(
                 "workspace = {}",
@@ -180,12 +224,21 @@ pub fn call(action: &Action) -> String {
             if *pinned {
                 rules.push("pin = true".to_string());
             }
+            if let Some(mark) = mark {
+                rules.push(format!("tag = {}", lua_str(&format!("+{mark}"))));
+            }
             format!(
                 "hl.dsp.exec_cmd({}, {{ {} }})",
                 lua_long_str(command),
                 rules.join(", ")
             )
         }
+        // Hyprland adds the `*` to a tag that a rule gave.
+        Action::Unmark { window: w, mark } => format!(
+            "hl.dsp.window.tag({{ tag = {}, window = {} }})",
+            lua_str(&format!("-{mark}*")),
+            window(w)
+        ),
         Action::SendToWorkspace {
             window: w,
             workspace,
@@ -247,30 +300,13 @@ pub fn call(action: &Action) -> String {
             format!("hl.dsp.focus({{ workspace = {} }})", lua_str(selector))
         }
         Action::FocusWindow(w) => format!("hl.dsp.focus({{ window = {} }})", window(w)),
-        Action::Layout(message) => format!("hl.dsp.layout({})", lua_str(message)),
-        Action::ToggleGroup { window: w } => {
-            format!("hl.dsp.group.toggle({{ window = {} }})", window(w))
-        }
-        Action::JoinGroup { window: w, side } => format!(
-            "hl.dsp.window.move({{ into_group = '{}', window = {} }})",
-            match side {
-                Direction::Left => "l",
-                Direction::Right => "r",
-                Direction::Up => "u",
-                Direction::Down => "d",
-            },
-            window(w)
-        ),
+        Action::Group { tabs, shown } => arrange::group(tabs, *shown),
+        Action::Arrange {
+            workspace,
+            windows,
+            carefully,
+        } => arrange::workspace(workspace, windows, *carefully),
     }
-}
-
-/// The same calls about a window that does not exist yet, for a dry run.
-pub fn focus_unknown(what: &str) -> String {
-    format!("hl.dsp.focus({{ window = <{what}> }})")
-}
-
-pub fn toggle_group_unknown(what: &str) -> String {
-    format!("hl.dsp.group.toggle({{ window = <{what}> }})")
 }
 
 /// An action reads as the call it becomes: in `--dry-run`, and in the `call`
@@ -368,6 +404,19 @@ impl HyprctlClient for RealHyprctl {
         self.json("monitors")
     }
 
+    fn get_workspaces(&self) -> Vec<HyprWorkspace> {
+        self.json("workspaces").unwrap_or_default()
+    }
+
+    fn eval(&self, script: &str) -> Result<(), HyprctlError> {
+        let reply = self.request(&format!("/eval {script}"))?;
+        let reply = String::from_utf8_lossy(&reply).trim().to_string();
+        match reply.strip_prefix("error: ") {
+            None if reply == "ok" => Ok(()),
+            why => Err(HyprctlError::ScriptFailed(why.unwrap_or(&reply).into())),
+        }
+    }
+
     fn dispatch(&self, call: &str) -> Result<(), HyprctlError> {
         let reply = self.request(&format!("/dispatch {call}"))?;
         // The verdict is the payload: "ok", or an "error:"/"warning:" line.
@@ -427,10 +476,12 @@ pub mod mock {
         pub dispatched: RefCell<Vec<String>>,
         pub client_frames: RefCell<Vec<Vec<HyprClient>>>,
         pub monitors: Vec<HyprMonitor>,
+        pub workspaces: Vec<HyprWorkspace>,
         pub reject: Option<String>,
         /// `getoption` answers by name; anything absent reads as unknown.
         pub options: std::collections::HashMap<String, serde_json::Value>,
         pub instance: Option<String>,
+        pub version: String,
     }
 
     impl Default for MockHyprctl {
@@ -458,10 +509,13 @@ pub mod mock {
                     scale: 1.0,
                     x: 0,
                     y: 0,
+                    reserved: [0; 4],
                 }],
+                workspaces: vec![],
                 reject: None,
                 options: Default::default(),
                 instance: None,
+                version: "0.56.2-mock".to_string(),
             }
         }
 
@@ -488,6 +542,10 @@ pub mod mock {
             Ok(self.monitors.clone())
         }
 
+        fn get_workspaces(&self) -> Vec<HyprWorkspace> {
+            self.workspaces.clone()
+        }
+
         fn dispatch(&self, call: &str) -> Result<(), HyprctlError> {
             self.dispatched.borrow_mut().push(call.to_string());
             match &self.reject {
@@ -497,7 +555,7 @@ pub mod mock {
         }
 
         fn get_hyprland_version(&self) -> Result<String, HyprctlError> {
-            Ok("0.56.2-mock".to_string())
+            Ok(self.version.clone())
         }
 
         fn get_option(&self, name: &str) -> Option<serde_json::Value> {
@@ -533,6 +591,8 @@ mod tests {
             pid: 100,
             mapped: true,
             grouped: vec![],
+            visible: true,
+            tags: vec![],
         }
     }
 
@@ -610,11 +670,11 @@ mod tests {
             "hl.dsp.window.close({ window = 'address:0x1' })"
         );
         assert_eq!(
-            call(&Action::JoinGroup {
+            call(&Action::Unmark {
                 window: w,
-                side: Direction::Up
+                mark: "hyprwake-3".into()
             }),
-            "hl.dsp.window.move({ into_group = 'u', window = 'address:0x1' })"
+            "hl.dsp.window.tag({ tag = '-hyprwake-3*', window = 'address:0x1' })"
         );
     }
 

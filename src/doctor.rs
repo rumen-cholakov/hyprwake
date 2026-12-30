@@ -117,7 +117,7 @@ fn layout_check(config: &Config, opts: &crate::layout::LayoutOptions) -> Check {
             )
         }
         (_, Some(kind)) => format!(
-            "{} rebuilding of {kind} trees",
+            "{} rebuilding of {kind} layouts",
             if mode == LayoutMode::Strict { "strict" } else { "best-effort" }
         ),
     };
@@ -192,26 +192,25 @@ fn browsers_check(providers: &crate::provider::ProviderSet) -> Option<Check> {
     })
 }
 
-/// Rebuilding groups relies on `group:auto_group`: a window opening while a
-/// group has focus joins it. Only worth a line when regrouping is on.
+/// Putting a window into a group by address came with Hyprland 0.56. Only
+/// worth a line when regrouping is on.
 fn groups_check(config: &Config, hyprctl: &dyn HyprctlClient) -> Option<Check> {
     if config.restore.groups != crate::config::GroupMode::Regroup {
         return None;
     }
-    let auto_group = hyprctl
-        .get_option("group.auto_group")
-        .as_ref()
-        .and_then(crate::layout::option_flag)
-        .unwrap_or(true);
-    Some(if auto_group {
-        Check::new("groups", Status::Ok, "window groups are rebuilt on restore")
-    } else {
-        Check::new(
+    let version = hyprctl.get_hyprland_version().unwrap_or_default();
+    let mut numbers = version.split(['.', '-']).map(|n| n.parse::<u32>().ok());
+    let known = (numbers.next().flatten(), numbers.next().flatten());
+    Some(match known {
+        (Some(0), Some(minor)) if minor < 56 => Check::new(
             "groups",
             Status::Warn,
-            "group:auto_group is off, so no window can be launched into a group; groups \
-             will come back as separate windows",
-        )
+            format!(
+                "rebuilding window groups needs Hyprland 0.56, and this is {version}; groups \
+                 will come back as separate windows"
+            ),
+        ),
+        _ => Check::new("groups", Status::Ok, "window groups are rebuilt on restore"),
     })
 }
 
@@ -631,11 +630,11 @@ mod tests {
             ..opts.clone()
         };
         assert_eq!(layout_check(&config, &kept).status, Status::Ok);
-        let scrolling = LayoutOptions {
-            layout: "scrolling".into(),
+        let foreign = LayoutOptions {
+            layout: "somebody's plugin".into(),
             ..opts
         };
-        assert!(layout_check(&config, &scrolling)
+        assert!(layout_check(&config, &foreign)
             .detail
             .contains("cannot infer"));
     }
@@ -685,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn regrouping_without_auto_group_is_a_warning() {
+    fn regrouping_on_an_old_hyprland_is_a_warning() {
         let mut config: Config = toml::from_str("").unwrap();
         let mut hypr = crate::hyprctl::mock::MockHyprctl::default();
         assert!(
@@ -694,10 +693,7 @@ mod tests {
         );
         config.restore.groups = crate::config::GroupMode::Regroup;
         assert_eq!(groups_check(&config, &hypr).unwrap().status, Status::Ok);
-        hypr.options.insert(
-            "group.auto_group".into(),
-            serde_json::json!({"bool": false}),
-        );
+        hypr.version = "0.55.4".into();
         assert_eq!(groups_check(&config, &hypr).unwrap().status, Status::Warn);
     }
 
@@ -779,6 +775,8 @@ mod tests {
             pid,
             mapped: true,
             grouped: vec![],
+            visible: true,
+            tags: vec![],
         }
     }
 

@@ -32,8 +32,8 @@
         "workspace 2 → eDP-1"
       ],
       "dispatched": [
-        "hl.dsp.exec_cmd([[code]], { workspace = '1 silent' })",
-        "hl.dsp.exec_cmd([[obsidian]], { workspace = '2 silent' })",
+        "hl.dsp.exec_cmd([[code]], { workspace = '1 silent', tag = '+hyprwake-1' })",
+        "hl.dsp.exec_cmd([[obsidian]], { workspace = '2 silent', tag = '+hyprwake-2' })",
         "hl.dsp.workspace.move({ workspace = '1', monitor = 'eDP-1' })",
         "hl.dsp.workspace.move({ workspace = '2', monitor = 'eDP-1' })",
         "hl.dsp.focus({ window = 'address:0x1' })"
@@ -51,11 +51,11 @@
     "dry_run": {
       "already_open": 0,
       "details": [
+        "[dry-run] obsidian → obsidian",
         "[dry-run] code → code",
         "[dry-run] foot → foot",
         "[dry-run] mpv → mpv",
         "[dry-run] foot → foot",
-        "[dry-run] obsidian → obsidian",
         "[dry-run] google-chrome profile \"Work\" → ws 3",
         "group 0 (foot, code) restored as separate windows: set [restore] groups = \"regroup\" to rebuild window groups"
       ],
@@ -72,11 +72,11 @@
       "already_open": 0,
       "details": [],
       "dispatched": [
-        "hl.dsp.exec_cmd([[code]], { workspace = '1 silent' })",
-        "hl.dsp.exec_cmd([[foot]], { workspace = '1 silent' })",
-        "hl.dsp.exec_cmd([[mpv]], { workspace = '10 silent' })",
-        "hl.dsp.exec_cmd([[foot]], { workspace = 'special:magic silent' })",
-        "hl.dsp.exec_cmd([[obsidian]], { workspace = '2 silent', float = true, move = {100, 100}, size = {900, 700}, pin = true })",
+        "hl.dsp.exec_cmd([[obsidian]], { workspace = '2 silent', float = true, move = {100, 100}, size = {900, 700}, pin = true, tag = '+hyprwake-2' })",
+        "hl.dsp.exec_cmd([[code]], { workspace = '1 silent', tag = '+hyprwake-1' })",
+        "hl.dsp.exec_cmd([[foot]], { workspace = '1 silent', tag = '+hyprwake-0' })",
+        "hl.dsp.exec_cmd([[mpv]], { workspace = '10 silent', tag = '+hyprwake-4' })",
+        "hl.dsp.exec_cmd([[foot]], { workspace = 'special:magic silent', tag = '+hyprwake-5' })",
         "hl.dsp.exec_cmd([[google-chrome-stable '--profile-directory=Profile 1']], { workspace = '3 silent' })",
         "hl.dsp.window.move({ workspace = '1', follow = false, window = 'address:0xb' })",
         "hl.dsp.window.move({ workspace = '2', follow = false, window = 'address:0xc' })",
@@ -108,6 +108,8 @@
     "dry_run": {
       "already_open": 0,
       "details": [
+        "[dry-run] obsidian → obsidian",
+        "  hyprctl dispatch hl.dsp.exec_cmd([[obsidian]], { workspace = '2 silent', float = true, move = {100, 100}, size = {900, 700}, pin = true })",
         "[dry-run] code → code",
         "  hyprctl dispatch hl.dsp.exec_cmd([[code]], { workspace = '1 silent' })",
         "[dry-run] foot → foot",
@@ -116,8 +118,6 @@
         "  hyprctl dispatch hl.dsp.exec_cmd([[mpv]], { workspace = '10 silent' })",
         "[dry-run] foot → foot",
         "  hyprctl dispatch hl.dsp.exec_cmd([[foot]], { workspace = 'special:magic silent' })",
-        "[dry-run] obsidian → obsidian",
-        "  hyprctl dispatch hl.dsp.exec_cmd([[obsidian]], { workspace = '2 silent', float = true, move = {100, 100}, size = {900, 700}, pin = true })",
         "[dry-run] google-chrome profile \"Work\" → ws 3",
         "  hyprctl dispatch hl.dsp.exec_cmd([[google-chrome-stable '--profile-directory=Profile 1']], { workspace = '3 silent' })",
         "  hyprctl dispatch hl.dsp.workspace.move({ workspace = '1', monitor = 'eDP-1' })",
@@ -142,11 +142,11 @@
     "live": {
       "already_open": 0,
       "details": [
+        "spawn obsidian → 2",
         "spawn code → 1",
         "spawn foot → 1",
         "spawn mpv → 10",
         "spawn foot → special:magic",
-        "spawn obsidian → 2",
         "paired foot → 0xa (class, same workspace)",
         "paired code → 0xb (class)",
         "place code → 1",
@@ -163,11 +163,11 @@
         "group 0 (foot, code) restored as separate windows: set [restore] groups = \"regroup\" to rebuild window groups"
       ],
       "dispatched": [
-        "hl.dsp.exec_cmd([[code]], { workspace = '1 silent' })",
-        "hl.dsp.exec_cmd([[foot]], { workspace = '1 silent' })",
-        "hl.dsp.exec_cmd([[mpv]], { workspace = '10 silent' })",
-        "hl.dsp.exec_cmd([[foot]], { workspace = 'special:magic silent' })",
-        "hl.dsp.exec_cmd([[obsidian]], { workspace = '2 silent', float = true, move = {100, 100}, size = {900, 700}, pin = true })",
+        "hl.dsp.exec_cmd([[obsidian]], { workspace = '2 silent', float = true, move = {100, 100}, size = {900, 700}, pin = true, tag = '+hyprwake-2' })",
+        "hl.dsp.exec_cmd([[code]], { workspace = '1 silent', tag = '+hyprwake-1' })",
+        "hl.dsp.exec_cmd([[foot]], { workspace = '1 silent', tag = '+hyprwake-0' })",
+        "hl.dsp.exec_cmd([[mpv]], { workspace = '10 silent', tag = '+hyprwake-4' })",
+        "hl.dsp.exec_cmd([[foot]], { workspace = 'special:magic silent', tag = '+hyprwake-5' })",
         "hl.dsp.exec_cmd([[google-chrome-stable '--profile-directory=Profile 1']], { workspace = '3 silent' })",
         "hl.dsp.window.move({ workspace = '1', follow = false, window = 'address:0xb' })",
         "hl.dsp.window.move({ workspace = '2', follow = false, window = 'address:0xc' })",
@@ -222,8 +222,8 @@
         "FAIL spawn code: dispatch rejected: nope"
       ],
       "dispatched": [
-        "hl.dsp.exec_cmd([[foot]], { workspace = '1 silent' })",
-        "hl.dsp.exec_cmd([[code]], { workspace = '2 silent' })",
+        "hl.dsp.exec_cmd([[foot]], { workspace = '1 silent', tag = '+hyprwake-0' })",
+        "hl.dsp.exec_cmd([[code]], { workspace = '2 silent', tag = '+hyprwake-1' })",
         "hl.dsp.workspace.move({ workspace = '1', monitor = 'eDP-1' })",
         "hl.dsp.workspace.move({ workspace = '2', monitor = 'eDP-1' })"
       ],
@@ -265,8 +265,8 @@
         "workspace 5 → eDP-1"
       ],
       "dispatched": [
-        "hl.dsp.exec_cmd([[code]], { workspace = '5 silent' })",
-        "hl.dsp.exec_cmd([[foot]], { workspace = '5 silent' })",
+        "hl.dsp.exec_cmd([[code]], { workspace = '5 silent', tag = '+hyprwake-1' })",
+        "hl.dsp.exec_cmd([[foot]], { workspace = '5 silent', tag = '+hyprwake-0' })",
         "hl.dsp.workspace.move({ workspace = '5', monitor = 'eDP-1' })",
         "hl.dsp.focus({ window = 'address:0xa' })"
       ],

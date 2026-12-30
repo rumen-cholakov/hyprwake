@@ -29,11 +29,11 @@ hyprwake doctor               # what would happen if you did
 | TUIs | `nvim`, `yazi`, `btop`, `lazygit`… relaunched inside the terminal, in their own directory |
 | Sessions | a program that can reopen its own session is asked to — Claude Code and codex come back on the same conversation, not a blank one |
 | Floating windows | pixel-exact position and size |
-| Tiling | opt-in: each workspace's dwindle or master split tree, read back from window geometry and rebuilt when it was read cleanly, also around windows a program reopens itself; reading order otherwise |
+| Tiling | each workspace's dwindle tree, master layout or scrolling columns, read back from window geometry and put back in one step once its windows are there |
 | Window state | pinned, fullscreen, maximized |
-| Window groups | opt-in: tabbed groups rebuilt as groups, tabs in their saved order; separate windows otherwise |
+| Window groups | opt-in: rebuilt as groups, tabs in their saved order and the same one in front; separate windows otherwise |
 | Browser profiles | one window per profile, each on its own workspace — Chromium family via `Local State`, Firefox family via `profiles.ini` |
-| Focus | never stolen — everything is placed silently, in the background; a layout rebuild focuses windows to split them, and hands focus back where it was saved |
+| Focus | never stolen — everything is placed silently, in the background |
 
 ## How it works
 
@@ -346,39 +346,36 @@ With `remap` or `collapse`, a display is recognised by serial, then make and
 model, then connector — so the same monitor on another port keeps its
 workspaces, and a different monitor on a familiar port does not inherit them.
 
-Tiling is recorded at every save: for each workspace, the split tree its
-tiled windows were in, read back from where they sit, and how cleanly they
-tiled. A restore rebuilds it from that:
+Tiling is recorded at every save: for each workspace, how its tiled windows
+shared it, read back from where they sit, and how cleanly they tiled. A
+restore puts them back that way:
 
 ```toml
 [restore]
-layout = "best-effort"       # default: rebuild each workspace's tree split by
-                             # split where it was read with enough confidence
-# layout = "reading-order"   # launch tiled windows in their saved reading
-                             # order, each after the one before maps
-# layout = "strict"          # rebuild every recorded tree, however unsure
+layout = "best-effort"       # default: put each workspace's tiling back where
+                             # it was read with enough confidence
+# layout = "strict"          # every recorded one, however unsure
+# layout = "reading-order"   # only launch tiled windows in their saved
+                             # reading order, each after the one before maps
 # layout = "off"             # record nothing, wait for nothing
 layout_min_confidence = 0.7
 ```
 
-A rebuild launches a workspace's windows one at a time, focusing each to
-split it with `preselect` and setting the ratio with `splitratio`, so it is
-slower than reading order and moves focus while it runs. Reading order is
-faster and leaves focus alone, but Hyprland opens a window on the side the
-mouse is on, so two windows can come back swapped. Rebuilding needs Hyprland's
-dwindle or master layout. With `dwindle:preserve_split` off, Hyprland derives
-every split's direction from its shape, so a rebuilt tree reflows when a
-window is resized — `doctor` warns about it. A workspace is launched in
-reading order instead, and `--verbose` says why, when its tree was read below
-the confidence bar (a pseudotiled window, gaps that are not the configured
-ones), when other windows are tiled on it, or when it is a special workspace.
-`hyprwake diff` reports a workspace whose windows are all open but tiled
-differently from the snapshot.
+A workspace's windows are launched together, in whatever order they come.
+Once they are all there, they are tiled in one step, which takes a few
+milliseconds and leaves the focus alone. If one never comes, the rest are
+arranged without it. `restore --layout-only` does the same with windows that
+are already open. The result is checked, and the report says when it is not
+what was saved.
 
-When one of the windows is reopened by its own program, or some are already
-open, the workspace is arranged once they are all there. Its windows are moved
-out of sight for a moment and put back in order. That is also what
-`restore --layout-only` does.
+This works for Hyprland's dwindle, master and scrolling layouts, whichever
+each workspace uses. A workspace is launched in reading order instead, and
+`--verbose` says why, when its tiling was read below the confidence bar (a
+pseudotiled window, gaps that are not the configured ones), or when other
+windows are tiled on it. With `dwindle:preserve_split` off, Hyprland derives
+every split's direction from its shape, so a rebuilt tree reflows when a
+window is resized; `doctor` warns about it. `hyprwake diff` reports a
+workspace whose windows are all open but tiled differently from the snapshot.
 
 Window groups come back as separate windows unless you ask for them:
 
@@ -387,12 +384,8 @@ Window groups come back as separate windows unless you ask for them:
 groups = "regroup"           # rebuild each group, tabs in their saved order
 ```
 
-A group is rebuilt by launching its first window, making it a group, and
-launching the others while the group has focus, so Hyprland's
-`group:auto_group` (on by default) takes each one in; every member is checked
-after it opens. A group with windows a program reopens itself — a browser's
-second window — is put together once they are open. One that spans workspaces
-comes back as separate windows, and the report says why.
+This needs Hyprland 0.56. A group that spans workspaces comes back as separate
+windows, and the report says why.
 
 More that is off until you ask for it:
 
@@ -434,15 +427,10 @@ table when you list any — and are read into the same providers.
 
 ## What it cannot do
 
-- **Which tab of a group was showing.** It is not recorded; the restore ends
-  on the window that had focus. A group that spans workspaces, or was on a
-  special one, comes back as separate windows.
-- **Every tiling, every time.** The split tree is inferred from window
-  geometry — Hyprland does not expose it — and rebuilt only where it was read
-  cleanly.
-  Workspaces with a fullscreen window or a window group, special workspaces,
-  and layouts other than dwindle and master (scrolling, centred master, a
-  plugin's) come back in reading order. Floating windows are always exact.
+- **Every tiling, every time.** Hyprland does not say how windows are tiled,
+  so it is read from their geometry, and put back only where that was clear.
+  Centred master and layouts from plugins come back in reading order.
+  Floating windows are always exact.
 - **In-app state.** Scrollback, unsaved edits, scroll positions — except
   where a program can reopen its own session, which is what `[tui.resume]`
   is for. Content

@@ -307,13 +307,13 @@ fn summary(r: &RestoreReport, opts: &RestoreOptions) -> (String, Vec<String>) {
     let mut notes = Vec::new();
     if r.layouts_rebuilt > 0 {
         notes.push(format!(
-            "{} rebuilt split by split",
+            "{} put back",
             count(r.layouts_rebuilt, "workspace layout")
         ));
     }
     if r.layouts_abandoned > 0 {
         notes.push(format!(
-            "{} abandoned part way",
+            "{} not put back",
             count(r.layouts_abandoned, "workspace layout")
         ));
     }

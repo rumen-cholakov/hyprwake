@@ -27,8 +27,18 @@
 
 - **`restore --layout-only`** puts the windows already open back where they
   were and launches nothing.
-- **Layouts and groups with windows a program reopens itself** are rebuilt
-  once those windows are open, instead of being skipped (still opt-in).
+- **Workspaces are tiled in one step.** Windows are launched together and,
+  once a workspace's are all there, put back in place within milliseconds.
+  Focus does not move, and it does not matter which one opens first or
+  whether a program reopened it itself. If a window never comes, the others
+  are arranged without it, and the result is checked.
+- **More layouts**: scrolling columns with their widths, scratchpads,
+  workspaces with another layout than the default one, several masters on any
+  side, and workspaces where a window was fullscreen.
+- **Groups are a tile like any other**, keep the tab that was in front, and no
+  longer depend on `group:auto_group`. This needs Hyprland 0.56 (still opt-in).
+- **Launched windows are known for certain.** Each carries a mark until it is
+  recognised, so two terminals on one workspace can no longer be mixed up.
 - **History.** Every changed desktop is kept for 14 days: `hyprwake history`,
   `restore --at "yesterday 17:00"`, `diff --at … --with …`, and `hyprwake undo`
   for what you just closed. A test holds a busy day to under 1 MB.
@@ -59,9 +69,8 @@
 
 - **Tiling layouts are rebuilt by default.** `[restore] layout` is now
   `"best-effort"`. In seven real reboots with it on, all 60 windows
-  hyprwake launched came back. The old default can swap two windows, because
-  Hyprland opens one on the side the mouse is on. It is slower and moves focus while it runs:
-  set `"reading-order"` to keep the old way.
+  hyprwake launched came back. Set `"reading-order"` to keep the old way,
+  which can swap two windows: Hyprland opens one on the side the mouse is on.
 - **The watcher sleeps when nothing happens.** It used to wake twice a second.
 - **Hyprland is asked over its socket**, not by starting `hyprctl` each time.
 - Late windows are looked for every 100 ms, not every second.

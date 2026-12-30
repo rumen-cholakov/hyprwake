@@ -4,8 +4,8 @@
 //! desktop and returns the steps, with no compositor and no clock. [`render`]
 //! turns a plan into the dry-run text, and `restore::Executor` carries one out,
 //! owning every dispatch, sleep and poll. Dry-run and live restore walk the
-//! same description, so a new kind of step — layout replay — extends the plan
-//! instead of forking restore a third time.
+//! same description, so a new kind of step extends the plan instead of forking
+//! restore.
 //!
 //! The sweep stays reactive and belongs to the executor: single-instance
 //! programs produce windows no plan can name in advance. The plan says which
@@ -17,15 +17,15 @@ pub use crate::compositor::Geometry;
 use crate::config::Config;
 use crate::config::MissingMonitor;
 use crate::config::{GroupMode, LayoutMode};
-use crate::hyprctl::{focus_unknown, toggle_group_unknown, HyprClient, HyprMonitor};
-use crate::layout::{self, ReplayOp};
+use crate::hyprctl::{HyprClient, HyprMonitor};
+use crate::layout;
 use crate::matching;
 use crate::provider::ProviderSet;
 use crate::restore::{
     grouped_sets, launch, launch_command, needs_placement, placement, workspace_monitors,
     RestoreOptions, RestoreReport,
 };
-use crate::session::{LayoutNode, Session, SessionClient, Workspace};
+use crate::session::{Session, SessionClient, Workspace};
 use crate::topology::{self, Placement};
 use crate::workspace::WorkspaceRef;
 use serde::Serialize;
@@ -65,52 +65,28 @@ pub enum Step {
         client: usize,
         class: String,
         workspace: String,
-        /// Tiled windows are launched one at a time per workspace: dwindle
-        /// tiles in the order windows *map*, so a fast terminal launched
-        /// second would otherwise overtake a slow browser launched first.
         tiled: bool,
-        /// Wait for the previous tiled window on this workspace to map first.
+        /// Wait for the previous tiled window on this workspace to map
+        /// first. Layouts tile in the order windows *map*, so a fast terminal
+        /// launched second would otherwise overtake a slow browser launched
+        /// first. Not where the workspace is arranged afterwards.
         wait_for_previous: bool,
         command: String,
         call: Action,
     },
-    /// A workspace whose saved split tree is rebuilt, split by split, before
-    /// anything else is launched onto it.
-    LayoutBegin {
-        workspace: String,
-        kind: String,
-        windows: usize,
-        confidence: f32,
-    },
-    /// Launch a window of a tree being rebuilt and wait for it to map: the
-    /// steps after it focus it to split or size it.
-    LayoutSpawn {
-        client: usize,
-        class: String,
-        workspace: String,
-        command: String,
-        call: Action,
-    },
-    /// Focus a window of a tree being rebuilt, then send the layout `call`.
-    LayoutMessage {
-        workspace: String,
-        focus: usize,
-        class: String,
-        message: String,
-        call: Action,
-    },
-    /// A saved tree that is not rebuilt, and why. Its windows are launched in
-    /// reading order instead.
-    LayoutSkipped { workspace: String, reason: String },
-    /// Rebuild a saved tree out of windows that are open by now, whoever
-    /// opened them: all but the first are taken off the workspace and moved
-    /// back in split by split.
+    /// Tile a workspace's windows the way they were, as soon as they are
+    /// all there, or with those that came once the wait is over.
     Arrange {
         workspace: String,
         kind: String,
         windows: usize,
         confidence: f32,
+        /// Every saved window on its tiles, tabs of groups included.
+        clients: Vec<usize>,
     },
+    /// A saved layout that is not rebuilt, and why. Its windows are launched
+    /// in reading order instead.
+    LayoutSkipped { workspace: String, reason: String },
     /// Launch one browser profile in its own window.
     SpawnProfile {
         class: String,
@@ -139,31 +115,14 @@ pub enum Step {
         classes: Vec<String>,
         reason: String,
     },
-    /// A window group rebuilt as one: its members are launched in their
-    /// saved order, the first made a group and the rest launched into it.
-    GroupBegin {
-        group: u32,
-        workspace: String,
-        classes: Vec<String>,
-    },
-    /// Launch one member of a group being rebuilt and wait for it to map.
-    /// The first is made a group; each later one is launched while the
-    /// group has focus, so the compositor's `group:auto_group` takes it in.
-    GroupSpawn {
-        group: u32,
-        client: usize,
-        class: String,
-        workspace: String,
-        first: bool,
-        command: String,
-        call: Action,
-    },
-    /// Put windows that are open by now into one group, in this order.
+    /// Put windows into one group, in this order, as soon as they are there.
     Regroup {
         group: u32,
         workspace: String,
         clients: Vec<usize>,
         classes: Vec<String>,
+        /// Which of them is the tab in front.
+        shown: usize,
     },
     /// Bring a monitor or a workspace forward.
     Focus { call: Action },
@@ -244,18 +203,19 @@ pub fn plan(
         use_uwsm,
         geometry,
         open,
-        rebuilt: HashSet::new(),
+        arranged: HashSet::new(),
         steps: Vec::new(),
         after: Vec::new(),
         already_open: 0,
         not_open: 0,
     };
+    // Groups before the layouts they are a tile of.
+    let unrestored = planner.groups();
     planner.layouts();
-    let (launched, unrestored) = planner.groups();
     if opts.layout_only {
         planner.place();
     } else {
-        planner.launches(&launched);
+        planner.launches();
         planner.profiles();
         // Everything not already on screen: windows launched above, and
         // those their programs reopen on their own.
@@ -334,24 +294,15 @@ struct Planner<'a> {
     geometry: BTreeMap<usize, Geometry>,
     /// Saved windows that are already on screen, and as which.
     open: HashMap<usize, &'a HyprClient>,
-    /// Saved windows a layout rebuild launches.
-    rebuilt: HashSet<usize>,
+    /// Workspaces that are arranged once their windows are there.
+    arranged: HashSet<String>,
     steps: Vec<Step>,
-    /// What can only be done once every window is there.
+    /// What can only be done once windows are there.
     after: Vec<Step>,
     already_open: usize,
     not_open: usize,
 }
 
-/// How something saved as a whole — a split tree, a group — is put back.
-enum Rebuild<T> {
-    /// Launched piece by piece into place.
-    Launched(T),
-    /// Put together from windows that are open once the sweep is done.
-    Afterwards(T),
-}
-
-type SavedTree<'a> = (&'a LayoutNode, &'a str);
 type Unrestored = (u32, Vec<usize>, String);
 
 impl<'a> Planner<'a> {
@@ -375,67 +326,38 @@ impl<'a> Planner<'a> {
             .collect()
     }
 
-    // ── saved trees ──
+    // ── saved layouts ──
 
-    /// Saved trees to rebuild, workspace by workspace, before the windows
-    /// launched in reading order.
+    /// Saved layouts to rebuild, workspace by workspace.
     fn layouts(&mut self) {
         for ws in &self.session.workspaces {
             let workspace = ws.workspace.selector();
-            let confidence = ws.layout_confidence.unwrap_or(0.0);
             match self.layout(ws) {
                 Ok(None) => {}
                 Err(reason) => self.steps.push(Step::LayoutSkipped { workspace, reason }),
-                Ok(Some(Rebuild::Afterwards((tree, kind)))) => self.after.push(Step::Arrange {
-                    workspace,
-                    kind: kind.to_string(),
-                    windows: layout::leaves(tree).len(),
-                    confidence,
-                }),
-                Ok(Some(Rebuild::Launched((tree, kind)))) => {
-                    self.steps.push(Step::LayoutBegin {
-                        workspace: workspace.clone(),
-                        kind: kind.to_string(),
-                        windows: layout::leaves(tree).len(),
-                        confidence,
-                    });
-                    for op in layout::replay(tree, kind) {
-                        let step = self.layout_step(op, &workspace);
-                        self.steps.push(step);
+                Ok(Some((windows, clients))) => {
+                    self.arranged.insert(workspace.clone());
+                    if windows == 1 {
+                        // It has the workspace to itself either way.
+                        continue;
                     }
+                    self.after.push(Step::Arrange {
+                        workspace,
+                        kind: ws.layout_kind.clone().unwrap_or_default(),
+                        windows,
+                        confidence: ws.layout_confidence.unwrap_or(0.0),
+                        clients,
+                    });
                 }
             }
         }
     }
 
-    fn layout_step(&mut self, op: ReplayOp, workspace: &str) -> Step {
-        let class = |i: usize| self.session.clients[i].class.clone();
-        match op {
-            ReplayOp::Spawn(index) => {
-                self.rebuilt.insert(index);
-                let (command, call) = self.launch(index);
-                Step::LayoutSpawn {
-                    client: index,
-                    class: class(index),
-                    workspace: workspace.to_string(),
-                    command,
-                    call,
-                }
-            }
-            ReplayOp::Message { focus, message } => Step::LayoutMessage {
-                workspace: workspace.to_string(),
-                focus,
-                class: class(focus),
-                call: Action::Layout(message.clone()),
-                message,
-            },
-        }
-    }
-
-    /// Whether and how a workspace's saved tree is rebuilt: `Ok(None)` when
-    /// there is nothing to decide (reading order is configured, or nothing
-    /// was recorded), `Err` with the reason a recorded tree is passed over.
-    fn layout(&self, ws: &'a Workspace) -> Result<Option<Rebuild<SavedTree<'a>>>, String> {
+    /// Whether a workspace's saved layout is rebuilt, as its number of tiles
+    /// and the windows on them: `Ok(None)` when there is nothing to decide
+    /// (reading order is configured, or nothing was recorded), `Err` with
+    /// the reason a recorded layout is passed over.
+    fn layout(&self, ws: &Workspace) -> Result<Option<(usize, Vec<usize>)>, String> {
         let mode = self.config.restore.layout;
         let wanted = match mode {
             LayoutMode::BestEffort | LayoutMode::Strict => true,
@@ -443,88 +365,101 @@ impl<'a> Planner<'a> {
             LayoutMode::ReadingOrder => self.opts.layout_only,
             LayoutMode::Off => false,
         };
-        let (true, Some(kind)) = (wanted, ws.layout_kind.as_deref()) else {
+        if !wanted || ws.layout_kind.is_none() {
             return Ok(None);
+        }
+        let Some(arrangement) = layout::saved(ws) else {
+            return Err("no layout could be read from its windows when it was saved".into());
         };
         let confidence = ws.layout_confidence.unwrap_or(0.0);
-        let Some(tree) = &ws.layout else {
-            return Err("no split tree could be read from its windows when it was saved".into());
-        };
-        if ws.workspace.is_special() {
-            return Err(
-                "a special workspace is an overlay; its windows are not rebuilt as a tree".into(),
-            );
-        }
         let threshold = self.config.restore.layout_min_confidence;
         if mode != LayoutMode::Strict && confidence < threshold {
             return Err(format!(
-                "its tree was read at confidence {confidence:.2}, below the {threshold:.2} \
+                "its layout was read at confidence {confidence:.2}, below the {threshold:.2} \
                  layout_min_confidence"
             ));
         }
         let clients = &self.session.clients;
-        let leaves = layout::leaves(tree);
-        let tiled: HashSet<usize> = (0..clients.len())
-            .filter(|&i| clients[i].workspace.same(&ws.workspace) && !clients[i].floating)
-            .collect();
-        if leaves.len() != tiled.len() || leaves.iter().any(|i| !tiled.contains(i)) {
-            return Err("its tree does not cover the windows saved on it".into());
-        }
-        if self.opts.layout_only {
-            return match leaves.iter().find(|i| !self.open.contains_key(i)) {
-                Some(&i) => Err(format!("its {} window is not open", clients[i].class)),
-                None => Ok(Some(Rebuild::Afterwards((tree, kind)))),
+        let tiles = arrangement.tiles();
+        let mut on_tiles: Vec<usize> = Vec::new();
+        for &&tile in &tiles {
+            let Some(client) = clients.get(tile) else {
+                return Err("its layout names a window that was not saved".into());
             };
+            match client.group {
+                None => on_tiles.push(tile),
+                Some(group) => {
+                    let members: Vec<usize> = (0..clients.len())
+                        .filter(|&i| clients[i].group == Some(group))
+                        .collect();
+                    if self.group(&members).is_err() && !self.still_grouped(&members) {
+                        return Err(
+                            "a window group on it comes back as separate windows, and has no \
+                             tile of its own then"
+                                .into(),
+                        );
+                    }
+                    on_tiles.extend(members);
+                }
+            }
         }
-        // A window that is none of ours keeps its place.
-        let stranger = self.live.iter().any(|w| {
-            w.workspace.same(&ws.workspace)
-                && !w.floating
-                && !leaves
-                    .iter()
-                    .any(|i| self.open.get(i).is_some_and(|o| o.address == w.address))
-        });
-        if stranger {
+        let tiled = (0..clients.len())
+            .filter(|&i| clients[i].workspace.same(&ws.workspace) && !clients[i].floating);
+        let covered: HashSet<usize> = on_tiles.iter().copied().collect();
+        if !tiled.eq(covered
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>())
+        {
+            return Err("its layout does not cover the windows saved on it".into());
+        }
+        if self.opts.layout_only && !on_tiles.iter().any(|i| self.open.contains_key(i)) {
+            return Err("none of its windows is open".into());
+        }
+        // A window that is none of ours keeps its place. One of ours that
+        // belongs elsewhere is about to go there, if windows are moved.
+        let ours = |w: &HyprClient| {
+            self.open.iter().any(|(i, o)| {
+                o.address == w.address && (self.opts.layout_only || on_tiles.contains(i))
+            })
+        };
+        if self
+            .live
+            .iter()
+            .any(|w| w.workspace.same(&ws.workspace) && !w.floating && !ours(w))
+        {
             return Err("it already has windows open".into());
         }
-        // Launched split by split when every window is ours to launch.
-        // Otherwise -- a browser that reopens its own, a window already here
-        // -- the tree is put together once they have all arrived.
-        let ours = leaves
-            .iter()
-            .all(|i| clients[*i].launch.spawn && !self.open.contains_key(i));
-        Ok(Some(if ours {
-            Rebuild::Launched((tree, kind))
-        } else {
-            Rebuild::Afterwards((tree, kind))
-        }))
+        Ok(Some((tiles.len(), on_tiles)))
     }
 
     // ── window groups ──
 
-    /// Window groups to launch as groups, and why the others are not.
-    /// Those put together afterwards are queued.
-    fn groups(&mut self) -> (BTreeMap<u32, Vec<usize>>, Vec<Unrestored>) {
-        let mut launched = BTreeMap::new();
+    /// Queue the window groups to rebuild, and say why the others are not.
+    fn groups(&mut self) -> Vec<Unrestored> {
         let mut unrestored = Vec::new();
         for (group, members) in grouped_sets(self.session) {
             if self.opts.layout_only && self.still_grouped(&members) {
                 continue;
             }
             match self.group(&members) {
-                Ok(Rebuild::Launched(ordered)) => {
-                    launched.insert(group, ordered);
+                Ok(ordered) => {
+                    let clients = &self.session.clients;
+                    self.after.push(Step::Regroup {
+                        group,
+                        workspace: clients[ordered[0]].workspace.selector(),
+                        classes: self.classes(&ordered),
+                        shown: ordered
+                            .iter()
+                            .position(|&i| clients[i].group_shown)
+                            .unwrap_or(0),
+                        clients: ordered,
+                    });
                 }
-                Ok(Rebuild::Afterwards(ordered)) => self.after.push(Step::Regroup {
-                    group,
-                    workspace: self.session.clients[ordered[0]].workspace.selector(),
-                    classes: self.classes(&ordered),
-                    clients: ordered,
-                }),
                 Err(reason) => unrestored.push((group, members, reason)),
             }
         }
-        (launched, unrestored)
+        unrestored
     }
 
     /// Whether these windows are open and in one group already.
@@ -536,9 +471,9 @@ impl<'a> Planner<'a> {
         })
     }
 
-    /// Whether and how a window group is rebuilt, with its members in tab
-    /// order, or why it comes back as separate windows.
-    fn group(&self, members: &[usize]) -> Result<Rebuild<Vec<usize>>, String> {
+    /// The members of a window group in tab order, or why it comes back as
+    /// separate windows.
+    fn group(&self, members: &[usize]) -> Result<Vec<usize>, String> {
         let clients = &self.session.clients;
         if self.config.restore.groups != GroupMode::Regroup {
             return Err("set [restore] groups = \"regroup\" to rebuild window groups".into());
@@ -550,28 +485,14 @@ impl<'a> Planner<'a> {
         {
             return Err("its members were saved on different workspaces".into());
         }
-        if first.workspace.is_special() {
-            return Err("it was on a special workspace, which focusing would toggle".into());
-        }
-        if members.iter().any(|i| self.rebuilt.contains(i)) {
-            return Err("its windows are part of a layout rebuild".into());
+        if self.opts.layout_only {
+            if let Some(&i) = members.iter().find(|i| !self.open.contains_key(i)) {
+                return Err(format!("its {} window is not open", clients[i].class));
+            }
         }
         let mut ordered = members.to_vec();
         ordered.sort_by_key(|&i| (clients[i].group_position.unwrap_or(u32::MAX), i));
-        if self.opts.layout_only {
-            return match members.iter().find(|i| !self.open.contains_key(i)) {
-                Some(&i) => Err(format!("its {} window is not open", clients[i].class)),
-                None => Ok(Rebuild::Afterwards(ordered)),
-            };
-        }
-        let ours = members
-            .iter()
-            .all(|i| clients[*i].launch.spawn && !self.open.contains_key(i));
-        Ok(if ours {
-            Rebuild::Launched(ordered)
-        } else {
-            Rebuild::Afterwards(ordered)
-        })
+        Ok(ordered)
     }
 
     // ── windows ──
@@ -628,31 +549,17 @@ impl<'a> Planner<'a> {
         order
     }
 
-    fn launches(&mut self, groups: &BTreeMap<u32, Vec<usize>>) {
-        let group_of: HashMap<usize, u32> = groups
-            .iter()
-            .flat_map(|(g, members)| members.iter().map(move |m| (*m, *g)))
-            .collect();
-        let mut groups_emitted: HashSet<u32> = HashSet::new();
+    fn launches(&mut self) {
         let mut previous_tiled: Option<String> = None;
-        for index in self.reading_order() {
+        // Those that wait for one another last, so that they hold up nobody.
+        let mut order = self.reading_order();
+        order.sort_by_key(|&i| {
+            let client = &self.session.clients[i];
+            self.in_sequence(client)
+        });
+        for index in order {
             let client = &self.session.clients[index];
-            if self.rebuilt.contains(&index) {
-                continue;
-            }
             let workspace = client.workspace.selector();
-            let tiled = !client.floating;
-            if let Some(&group) = group_of.get(&index) {
-                // The whole group goes where its first member falls in
-                // reading order; the other members were launched with it.
-                if groups_emitted.insert(group) {
-                    self.launch_group(group, &groups[&group], &workspace);
-                    if tiled {
-                        previous_tiled = Some(workspace);
-                    }
-                }
-                continue;
-            }
             if let Some(window) = self.open.get(&index) {
                 self.already_open += 1;
                 self.steps.push(Step::AlreadyOpen {
@@ -666,41 +573,28 @@ impl<'a> Planner<'a> {
                 continue;
             }
             let (command, call) = self.launch(index);
+            let in_sequence = self.in_sequence(client);
             self.steps.push(Step::Spawn {
                 client: index,
                 class: client.class.clone(),
-                wait_for_previous: tiled
-                    && self.config.restore.layout != LayoutMode::Off
+                wait_for_previous: in_sequence
                     && previous_tiled.as_deref() == Some(workspace.as_str()),
                 call,
                 command,
                 workspace: workspace.clone(),
-                tiled,
+                tiled: !client.floating,
             });
-            if tiled {
+            if in_sequence {
                 previous_tiled = Some(workspace);
             }
         }
     }
 
-    fn launch_group(&mut self, group: u32, members: &[usize], workspace: &str) {
-        self.steps.push(Step::GroupBegin {
-            group,
-            workspace: workspace.to_string(),
-            classes: self.classes(members),
-        });
-        for (n, &member) in members.iter().enumerate() {
-            let (command, call) = self.launch(member);
-            self.steps.push(Step::GroupSpawn {
-                group,
-                client: member,
-                class: self.session.clients[member].class.clone(),
-                workspace: workspace.to_string(),
-                first: n == 0,
-                call,
-                command,
-            });
-        }
+    /// Whether the order in which a window opens decides where it goes.
+    fn in_sequence(&self, client: &SessionClient) -> bool {
+        !client.floating
+            && self.config.restore.layout != LayoutMode::Off
+            && !self.arranged.contains(&client.workspace.selector())
     }
 
     fn profiles(&mut self) {
@@ -726,6 +620,7 @@ impl<'a> Planner<'a> {
                     workspace: workspace.selector(),
                     float: None,
                     pinned: false,
+                    mark: None,
                 },
                 command,
             });
@@ -850,13 +745,7 @@ pub fn with_geometry(client: &SessionClient, geometry: Option<&Geometry>) -> Ses
 impl Step {
     /// Whether this starts a program.
     pub fn is_launch(&self) -> bool {
-        matches!(
-            self,
-            Step::Spawn { .. }
-                | Step::SpawnProfile { .. }
-                | Step::LayoutSpawn { .. }
-                | Step::GroupSpawn { .. }
-        )
+        matches!(self, Step::Spawn { .. } | Step::SpawnProfile { .. })
     }
 
     /// What the executor reports for a monitor it will not use.
@@ -887,31 +776,6 @@ pub fn render(plan: &RestorePlan, opts: &RestoreOptions) -> RestoreReport {
     let out = &mut report.details;
     for step in &plan.steps {
         match step {
-            Step::LayoutBegin {
-                workspace,
-                kind,
-                windows,
-                confidence,
-            } => out.push(format!(
-                "[layout] workspace {workspace}: rebuilding a {kind} tree of {windows} windows \
-                 (confidence {confidence:.2})"
-            )),
-            Step::LayoutSpawn {
-                class,
-                command,
-                call,
-                ..
-            } => {
-                out.push(format!("[dry-run] {class} → {command}"));
-                out.push(format!("  hyprctl dispatch {call}"));
-            }
-            Step::LayoutMessage { class, call, .. } => {
-                out.push(format!(
-                    "  hyprctl dispatch {}",
-                    focus_unknown(&format!("the {class} window"))
-                ));
-                out.push(format!("  hyprctl dispatch {call}"));
-            }
             Step::LayoutSkipped { workspace, reason } => out.push(format!(
                 "[layout] workspace {workspace}: not rebuilt, {reason}; launched in reading order"
             )),
@@ -982,34 +846,6 @@ pub fn render(plan: &RestorePlan, opts: &RestoreOptions) -> RestoreReport {
             } => {
                 out.push(Step::group_note(*group, classes, reason));
             }
-            Step::GroupBegin {
-                group,
-                workspace,
-                classes,
-            } => out.push(format!(
-                "[group] group {group} on workspace {workspace} rebuilt from {} windows: {}",
-                classes.len(),
-                classes.join(", ")
-            )),
-            Step::GroupSpawn {
-                class,
-                command,
-                call,
-                first,
-                ..
-            } => {
-                if !*first {
-                    out.push(format!("  hyprctl dispatch {}", focus_unknown("the group")));
-                }
-                out.push(format!("[dry-run] {class} → {command}"));
-                out.push(format!("  hyprctl dispatch {call}"));
-                if *first {
-                    out.push(format!(
-                        "  hyprctl dispatch {}",
-                        toggle_group_unknown(&format!("the {class} window"))
-                    ));
-                }
-            }
             Step::Place { class, calls, .. } => {
                 out.push(format!("[place] {class}"));
                 out.extend(calls.iter().map(|c| format!("  hyprctl dispatch {c}")));
@@ -1019,9 +855,11 @@ pub fn render(plan: &RestorePlan, opts: &RestoreOptions) -> RestoreReport {
                 kind,
                 windows,
                 confidence,
+                ..
             } => out.push(format!(
-                "[layout] workspace {workspace}: its {windows} windows moved back into a {kind} \
-                 tree (confidence {confidence:.2}), unless they already are"
+                "[layout] workspace {workspace}: its {windows} {} put back in their saved {kind} \
+                 layout (confidence {confidence:.2})",
+                if *windows == 1 { "tile" } else { "tiles" }
             )),
             Step::Regroup {
                 group,
@@ -1029,7 +867,7 @@ pub fn render(plan: &RestorePlan, opts: &RestoreOptions) -> RestoreReport {
                 classes,
                 ..
             } => out.push(format!(
-                "[group] group {group} on workspace {workspace} put together from open windows: {}",
+                "[group] group {group} on workspace {workspace} put together: {}",
                 classes.join(", ")
             )),
             Step::Sweep { .. } | Step::FocusWindow { .. } => {}
@@ -1067,6 +905,7 @@ mod tests {
             focus_history_id: -1,
             group: None,
             group_position: None,
+            group_shown: false,
             identity: Default::default(),
             launch: LaunchInfo {
                 argv: vec![class.to_string()],
@@ -1095,6 +934,8 @@ mod tests {
             pid: 1,
             mapped: true,
             grouped: vec![],
+            visible: true,
+            tags: vec![],
         }
     }
 
@@ -1138,6 +979,7 @@ mod tests {
                 scale: 1.0,
                 x: 1920 * i as i32,
                 y: 0,
+                reserved: [0; 4],
             })
             .collect()
     }
@@ -1170,10 +1012,10 @@ mod tests {
         assert_eq!(
             spawned(&p),
             vec![
-                ("code".into(), false),
-                ("foot".into(), true),      // same workspace, after code
-                ("kitty".into(), false),    // a new workspace does not wait
                 ("obsidian".into(), false), // floating: placed exactly, never waits
+                ("code".into(), false),
+                ("foot".into(), true),   // same workspace, after code
+                ("kitty".into(), false), // a new workspace does not wait
             ]
         );
         assert_eq!(p.launches, 4);
@@ -1261,6 +1103,7 @@ mod tests {
                 leaf(0),
                 leaf(1),
             )),
+            columns: vec![],
             layout_kind: Some("dwindle".into()),
             layout_confidence: Some(1.0),
         }];
@@ -1283,66 +1126,116 @@ mod tests {
             &RestoreOptions::default(),
             false,
         );
-        assert!(!p.steps.iter().any(|s| matches!(
-            s,
-            Step::LayoutBegin { .. } | Step::LayoutSkipped { .. } | Step::LayoutSpawn { .. }
-        )));
-        assert_eq!(spawned(&p).len(), 2);
-    }
-
-    #[test]
-    fn best_effort_rebuilds_the_tree_instead_of_launching_in_reading_order() {
-        let p = plan(
-            &tree_session(true),
-            &[],
-            None,
-            &with_layout(LayoutMode::BestEffort),
-            &RestoreOptions::default(),
-            false,
-        );
-        assert!(
-            spawned(&p).is_empty(),
-            "no reading-order launch for a rebuilt window"
-        );
-        let rebuilt: Vec<usize> = p
+        assert!(!p
             .steps
             .iter()
-            .filter_map(|s| match s {
-                Step::LayoutSpawn { client, .. } => Some(*client),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(rebuilt, vec![0, 1]);
-        assert_eq!(p.launches, 2);
-        assert!(p.steps.contains(&Step::Sweep { expect: vec![0, 1] }));
+            .any(|s| matches!(s, Step::Arrange { .. } | Step::LayoutSkipped { .. })));
+        assert_eq!(
+            spawned(&p),
+            vec![("foot".into(), false), ("code".into(), true)]
+        );
     }
 
     #[test]
-    fn a_tree_with_windows_hyprwake_does_not_launch_is_put_together_afterwards() {
-        let p = plan(
-            &tree_session(false),
-            &[],
-            None,
-            &with_layout(LayoutMode::Strict),
-            &RestoreOptions::default(),
-            false,
+    fn a_workspace_that_is_arranged_afterwards_launches_all_at_once() {
+        let mut s = tree_session(true);
+        // One whose layout is not known, which goes by the order.
+        s.clients.insert(0, saved("mpv", (1, "1"), 0));
+        s.clients.insert(1, saved("vlc", (1, "1"), 900));
+        s.workspaces[0].layout = Some(crate::layout::tests::node(
+            crate::session::Axis::Horizontal,
+            0.5,
+            crate::layout::tests::leaf(2),
+            crate::layout::tests::leaf(3),
+        ));
+        let p = plan(&s, &[], None, &config(), &RestoreOptions::default(), false);
+        assert_eq!(
+            spawned(&p),
+            vec![
+                ("foot".into(), false),
+                ("code".into(), false),
+                ("mpv".into(), false),
+                ("vlc".into(), true)
+            ],
+            "nobody waits for those that wait for each other"
         );
         let at = |want: fn(&Step) -> bool| p.steps.iter().position(want);
         let sweep = at(|s| matches!(s, Step::Sweep { .. })).unwrap();
-        let arrange = at(|s| matches!(s, Step::Arrange { windows: 2, .. })).unwrap();
+        let arrange =
+            at(|s| matches!(s, Step::Arrange { windows: 2, clients, .. } if *clients == [2, 3]))
+                .unwrap();
         assert!(sweep < arrange, "only once its windows have arrived");
-        assert_eq!(spawned(&p).len(), 1);
-        // but not on a workspace somebody else is using
-        let busy = plan(
-            &tree_session(true),
-            &[live("mpv", (2, "2"))],
-            None,
-            &with_layout(LayoutMode::Strict),
-            &RestoreOptions::default(),
-            false,
-        );
-        assert!(busy.steps.iter().any(|s| matches!(s,
+    }
+
+    #[test]
+    fn a_workspace_somebody_uses_is_not_arranged() {
+        let busy = |opts: &RestoreOptions| {
+            plan(
+                &tree_session(true),
+                &[live("mpv", (2, "2"))],
+                None,
+                &with_layout(LayoutMode::Strict),
+                opts,
+                false,
+            )
+        };
+        assert!(busy(&RestoreOptions::default())
+            .steps
+            .iter()
+            .any(|s| matches!(s,
             Step::LayoutSkipped { reason, .. } if reason.contains("already has windows"))));
+    }
+
+    #[test]
+    fn a_window_about_to_leave_does_not_count_as_somebody_else() {
+        // mpv is saved on 5 and sits on 2: put back in place, 2 is free.
+        let mut s = tree_session(true);
+        s.clients.push(saved("mpv", (5, "5"), 0));
+        let desktop = [
+            live("foot", (2, "2")),
+            live("code", (2, "2")),
+            live("mpv", (2, "2")),
+        ];
+        let arranged = |opts: &RestoreOptions| {
+            plan(&s, &desktop, None, &config(), opts, false)
+                .steps
+                .iter()
+                .any(|s| matches!(s, Step::Arrange { .. }))
+        };
+        assert!(arranged(&layout_only()));
+        let merging = RestoreOptions {
+            missing_only: true,
+            ..Default::default()
+        };
+        assert!(!arranged(&merging), "merging moves nothing that is open");
+    }
+
+    #[test]
+    fn a_group_is_one_tile_when_groups_are_rebuilt() {
+        use crate::layout::tests::{leaf, node};
+        let mut s = tree_session(true);
+        let mut tab = saved("kitty", (2, "2"), 900);
+        (tab.group, tab.group_position, tab.group_shown) = (Some(0), Some(1), true);
+        s.clients.push(tab);
+        (s.clients[1].group, s.clients[1].group_position) = (Some(0), Some(0));
+        s.workspaces[0].layout = Some(node(
+            crate::session::Axis::Horizontal,
+            0.5,
+            leaf(0),
+            leaf(1),
+        ));
+        let mut c = config();
+        let skipped = plan(&s, &[], None, &c, &RestoreOptions::default(), false);
+        assert!(skipped.steps.iter().any(
+            |s| matches!(s, Step::LayoutSkipped { reason, .. } if reason.contains("window group"))
+        ));
+        c.restore.groups = GroupMode::Regroup;
+        let p = plan(&s, &[], None, &c, &RestoreOptions::default(), false);
+        let at = |want: fn(&Step) -> bool| p.steps.iter().position(want).unwrap();
+        let regroup = at(|s| matches!(s, Step::Regroup { shown: 1, .. }));
+        let arrange =
+            at(|s| matches!(s, Step::Arrange { windows: 2, clients, .. } if clients.len() == 3));
+        assert!(regroup < arrange, "a group before the tree it is a tile of");
     }
 
     #[test]
@@ -1747,7 +1640,7 @@ mod tests {
     /// Asked for by name, so the tree is rebuilt whatever a restore that
     /// launches would do, short of it being turned off.
     #[test]
-    fn layout_only_rebuilds_trees_whose_windows_are_all_open() {
+    fn layout_only_rebuilds_trees_whose_windows_are_open() {
         let s = tree_session(true);
         let both = [live("foot", (2, "2")), live("code", (7, "7"))];
         let arranged = |mode, desktop: &[HyprClient]| {
@@ -1758,7 +1651,11 @@ mod tests {
         };
         assert!(arranged(LayoutMode::ReadingOrder, &both));
         assert!(!arranged(LayoutMode::Off, &both));
-        assert!(!arranged(LayoutMode::ReadingOrder, &both[..1]));
+        assert!(
+            arranged(LayoutMode::ReadingOrder, &both[..1]),
+            "what is open is put back as far as it goes"
+        );
+        assert!(!arranged(LayoutMode::ReadingOrder, &[]));
     }
 
     #[test]
@@ -1801,6 +1698,7 @@ mod tests {
             workspace: "1".into(),
             clients: vec![1, 0],
             classes: vec!["code".into(), "foot".into()],
+            shown: 0,
         }));
         assert_eq!(p.groups_unrestored, 0);
     }

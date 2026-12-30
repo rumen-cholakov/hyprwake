@@ -239,6 +239,7 @@ mod tests {
             focus_history_id: -1,
             group: None,
             group_position: None,
+            group_shown: false,
             identity: Default::default(),
             launch: LaunchInfo {
                 argv: vec![class.to_string()],
@@ -267,6 +268,8 @@ mod tests {
             pid: 1,
             mapped: true,
             grouped: vec![],
+            visible: true,
+            tags: vec![],
         }
     }
 

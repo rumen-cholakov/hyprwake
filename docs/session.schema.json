@@ -50,8 +50,17 @@
         "workspace": { "$ref": "#/$defs/workspace_ref" },
         "monitor": { "type": "string" },
         "layout": { "anyOf": [{ "$ref": "#/$defs/layout_node" }, { "type": "null" }] },
+        "columns": { "type": "array", "items": { "$ref": "#/$defs/layout_column" } },
         "layout_kind": { "type": ["string", "null"] },
         "layout_confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 }
+      }
+    },
+    "layout_column": {
+      "type": "object",
+      "required": ["width", "clients"],
+      "properties": {
+        "width": { "type": "number", "minimum": 0, "maximum": 1 },
+        "clients": { "type": "array", "minItems": 1, "items": { "type": "integer", "minimum": 0 } }
       }
     },
     "layout_node": {
@@ -92,6 +101,7 @@
         "focus_history_id": { "type": "integer" },
         "group": { "type": ["integer", "null"] },
         "group_position": { "type": ["integer", "null"] },
+        "group_shown": { "type": "boolean" },
         "identity": { "$ref": "#/$defs/identity" },
         "launch": { "$ref": "#/$defs/launch" }
       }

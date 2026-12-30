@@ -143,7 +143,7 @@ def tree():
 
 @case
 def dwindle():
-    config("")  # rebuilding is the default
+    config("")
     tree()
     before = shape()
     wake("save", "t")
@@ -166,23 +166,185 @@ def layout_only():
     do(f"hl.dsp.window.float({{ action = 'on', window = 'address:{addresses['c']}' }})")
     assert shape() != before
     out = wake("restore", "t", "--layout-only")
-    assert "1 workspace layout rebuilt" in out, out
+    assert "1 workspace layout put back" in out, out
     same(before)
     assert addresses == {c["class"]: c["address"] for c in clients()}, "nothing may be relaunched"
-    assert not [c for c in clients() if c["workspace"]["name"] == "special:hyprwake"], "left parked"
     again = wake("restore", "t", "--layout-only")
-    assert "rebuilt" not in again and "5 already there" in again, again
+    assert "put back" not in again and "5 already there" in again, again
 
 
 @case
 def master():
-    config("")  # rebuilding is the default
+    config("")
     ctl("eval", "hl.config({ general = { layout = 'master' } })")
     launch("a", 4)
     do("hl.dsp.focus({ workspace = '4' })")
     for cls in ("b", "c"):
         launch(cls, 4)
     do("hl.dsp.layout('mfact exact 0.65')")
+    before = shape()
+    wake("save", "t")
+    close_all()
+    wake("restore", "t")
+    same(before)
+
+
+def quarters():
+    """(a over c) | (b over d): no window of it can be put in without focus."""
+    launch("a", 3)
+    do("hl.dsp.focus({ workspace = '3' })")
+    for beside, cls, side, ratio in (("a", "b", "r", 1.2), ("a", "c", "d", 0.6), ("b", "d", "d", 1.4)):
+        focus(beside)
+        do(f"hl.dsp.layout('preselect {side}')")
+        launch(cls, 3)
+        focus(beside)
+        do(f"hl.dsp.layout('splitratio {ratio} exact')")
+
+
+@case
+def quarters_behind_your_back():
+    config("")
+    quarters()
+    launch("here", 1)
+    focus("here")
+    before = shape()
+    wake("save", "t")
+    close("a", "b", "c", "d")
+    wake("restore", "t", "--missing-only")
+    same(before)
+    assert ask("activewindow")["class"] == "here", ask("activewindow")
+    assert ask("activeworkspace")["name"] == "1"
+    options = [ctl("getoption", f"dwindle.{o}") for o in ("force_split", "default_split_ratio", "use_active_for_splits")]
+    assert ["int: 0", "float: 1.000000", "bool: true"] == [o.splitlines()[0] for o in options], options
+    assert not [c for c in clients() if c["tags"]], "marks left on windows"
+
+
+@case
+def a_workspace_in_view():
+    config("")
+    tree()
+    before = shape()
+    wake("save", "t")
+    for cls in ("c", "a"):
+        send(cls, 5)
+        send(cls, 3)
+    focus("b")
+    assert shape() != before
+    assert "1 workspace layout put back" in wake("restore", "t", "--layout-only")
+    same(before)
+
+
+@case
+def a_window_that_never_comes():
+    config("")
+    tree()
+    wake("save", "t")
+    path = "/run/w/data/hyprwake/sessions/t.json"
+    saved = stored("t")
+    next(c for c in saved["clients"] if c["class"] == "b")["launch"]["argv"] = ["true"]
+    with open(path, "w") as f:
+        json.dump(saved, f)
+    close_all()
+    out = wake("restore", "t", "-v")
+    assert "without b, which did not open" in out, out
+    now = shape()
+    # a | (c | d): what is left of b's split takes its whole box.
+    assert now["a"][2][0] < now["c"][2][0] + now["d"][2][0] + 40 and now["c"][1][1] == now["a"][1][1], now
+
+
+@case
+def a_group_in_a_tree():
+    config("[restore]\ngroups = 'regroup'\n")
+    tree()
+    for cls in ("x", "y"):
+        launch(cls, 3)
+    members = [window(c)["address"] for c in ("b", "x", "y")]
+    do(f"hl.dsp.group.toggle({{ window = 'address:{members[0]}' }})")
+    for n, address in enumerate(members[1:], 2):
+        assert ctl("eval", f"hl.get_window('address:{members[0]}').group:add(hl.get_window('address:{address}'), {n})") == "ok"
+    do(f"hl.dsp.group.active({{ index = 2, window = 'address:{members[0]}' }})")
+    before, front = shape(), window("x")["visible"]
+    assert front and tabs("b") == ["b", "x", "y"]
+    wake("save", "t")
+    close_all()
+    wake("restore", "t")
+    same(before)
+    assert tabs("b") == ["b", "x", "y"], tabs("b")
+    assert window("x")["visible"] and not window("b")["visible"], "another tab is in front"
+
+
+@case
+def scrolling():
+    config("")
+    ctl("eval", "hl.workspace_rule({ workspace = '4', layout = 'scrolling' })")
+    ctl("eval", "hl.config({ scrolling = { column_width = 0.5 } })")
+    for cls, width in (("a", 0.3), ("b", 0.7), ("c", 0.5), ("d", 1.0)):
+        ctl("eval", f"hl.config({{ scrolling = {{ column_width = {width} }} }})")
+        launch(cls, 4)
+    ctl("eval", "hl.config({ scrolling = { column_width = 0.5 } })")
+    before = {c: v[2] for c, v in shape().items()}
+    wake("save", "t")
+    kept = stored("t")["workspaces"][0]
+    assert [c["width"] for c in kept["columns"]] == [0.3, 0.7, 0.5, 1.0], kept
+    close_all()
+    wake("restore", "t")
+    now = shape()
+    assert {c: v[2] for c, v in now.items()} == before, now
+    assert sorted(now, key=lambda c: now[c][1][0]) == ["a", "b", "c", "d"], now
+    # Two in one column.
+    focus("b")
+    do("hl.dsp.layout('consume')")
+    before = {c: v[2] for c, v in shape().items()}
+    wake("save", "u")
+    close_all()
+    wake("restore", "u")
+    assert {c: v[2] for c, v in shape().items()} == before, shape()
+
+
+@case
+def behind_a_fullscreen_window():
+    config("")
+    tree()
+    before = shape()
+    focus("c")
+    do("hl.dsp.window.fullscreen({ mode = 'fullscreen', action = 'set' })")
+    wait("c to fill the screen", lambda: window("c")["size"] == [1920, 1080])
+    wake("save", "t")
+    close_all()
+    wake("restore", "t")
+    wait("c to fill the screen again", lambda: window("c")["size"] == [1920, 1080])
+    do(f"hl.dsp.window.fullscreen({{ mode = 'fullscreen', action = 'unset', window = 'address:{window('c')['address']}' }})")
+    wait("c to shrink", lambda: window("c")["size"] != [1920, 1080])
+    same(before)
+
+
+@case
+def a_tree_on_a_scratchpad():
+    config("")
+    for cls in ("a", "b", "c"):
+        launch(cls, "special:magic")
+    before = shape()
+    launch("here", 1)
+    wake("save", "t")
+    close("a", "b", "c")
+    wake("restore", "t", "--missing-only")
+    now = shape()
+    del now["here"]
+    assert now == before, now
+    assert not [m for m in ask("monitors") if m["specialWorkspace"]["name"]], "the scratchpad was left open"
+
+
+@case
+def two_masters_on_the_right():
+    config("")
+    ctl("eval", "hl.config({ general = { layout = 'master' } })")
+    launch("a", 4)
+    do("hl.dsp.focus({ workspace = '4' })")
+    for cls in ("b", "c", "d"):
+        launch(cls, 4)
+    do("hl.dsp.layout('addmaster')")
+    do("hl.dsp.layout('orientationright')")
+    do("hl.dsp.layout('mfact exact 0.6')")
     before = shape()
     wake("save", "t")
     close_all()
@@ -322,9 +484,7 @@ def watcher():
 
 @case
 def contexts():
-    # Not the default layout: that leaves the side a window opens on to
-    # wherever the mouse is.
-    config("")  # rebuilding is the default
+    config("")
     launch("mail", 1)
     launch("x", 5)
     launch("y", 5)

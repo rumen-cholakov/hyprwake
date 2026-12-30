@@ -36,6 +36,11 @@ pub fn scoped(mut session: Session, workspaces: &[String]) -> Session {
     session.workspaces.retain(|w| within(&w.workspace));
     for w in &mut session.workspaces {
         w.layout = w.layout.take().and_then(|t| renumbered(t, &moved_to));
+        for column in &mut w.columns {
+            for client in &mut column.clients {
+                *client = moved_to.get(client).copied().unwrap_or(*client);
+            }
+        }
     }
     // Opening it should not send every other monitor somewhere.
     for m in &mut session.monitors {
@@ -218,6 +223,7 @@ mod tests {
             workspace: WorkspaceRef::new(3, "3"),
             monitor: "eDP-1".into(),
             layout: Some(node(Axis::Horizontal, 0.5, leaf(1), leaf(2))),
+            columns: vec![],
             layout_kind: Some("dwindle".into()),
             layout_confidence: Some(1.0),
         }];

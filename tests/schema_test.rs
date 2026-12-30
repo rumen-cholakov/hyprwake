@@ -62,7 +62,8 @@ fn check(value: &Value, schema: &Value, root: &Value, at: &str) -> Result<(), St
                 true
             }
             "properties" => {
-                for (name, inner) in value.as_object().unwrap() {
+                // Not an object: for "type" to say.
+                for (name, inner) in value.as_object().into_iter().flatten() {
                     let rule = rule
                         .get(name)
                         .ok_or_else(|| format!("{at}.{name} is not in the schema"))?;
@@ -102,6 +103,10 @@ fn everything() -> Value {
             "layout": {"node": "split", "axis": "horizontal", "ratio": 0.5,
                        "a": {"node": "leaf", "client": 0}, "b": {"node": "leaf", "client": 1}},
             "layout_kind": "dwindle", "layout_confidence": 1.0
+        }, {
+            "workspace": {"id": 4, "name": "4"}, "monitor": "eDP-1", "layout": null,
+            "columns": [{"width": 0.5, "clients": [0]}, {"width": 0.75, "clients": [1]}],
+            "layout_kind": "scrolling", "layout_confidence": 1.0
         }],
         "clients": [client(0), client(1)],
         "browser_profiles": [{
@@ -115,7 +120,7 @@ fn client(n: i32) -> Value {
         "address": "0x1", "class": "foot", "initial_class": "foot", "title": "t",
         "workspace": {"id": 3, "name": "3"}, "monitor": "eDP-1",
         "at": [n * 900, 0], "size": [900, 1200], "floating": false, "pinned": false,
-        "fullscreen": 0, "focus_history_id": n, "group": 0, "group_position": n,
+        "fullscreen": 0, "focus_history_id": n, "group": 0, "group_position": n, "group_shown": true,
         "identity": {"executable": "/usr/bin/foot", "initial_title": "foot", "provider": "foot"},
         "launch": {"argv": ["foot"], "spawn": true, "provider": "foot", "provider_state": {"a": 1}}
     })

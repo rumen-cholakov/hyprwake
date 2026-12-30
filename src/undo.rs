@@ -88,6 +88,8 @@ mod tests {
             pid: 1,
             mapped: true,
             grouped: vec![],
+            visible: true,
+            tags: vec![],
         }
     }
 

@@ -72,18 +72,25 @@ by its own `contract` number.
 | `workspace` | WorkspaceRef | v2 | Which workspace. |
 | `monitor` | string | v2 | The connector it was on. |
 | `layout` | LayoutNode \| null | v2 | The split tree its tiled windows were in, read back from their geometry. `null` when none could be read, or `[restore] layout = "off"`. |
-| `layout_kind` | string \| null | v2 | `dwindle`, or `master-left`, `master-right`, `master-top`, `master-bottom`. `null` for a layout that is not inferred (scrolling, centred master). |
+| `columns` | [LayoutColumn] | v2, after 0.2.0 | On a scrolling workspace, its columns, left to right, instead of a tree. Absent otherwise. |
+| `layout_kind` | string \| null | v2 | `dwindle`, or `master-left`, `master-right`, `master-top`, `master-bottom`, or `scrolling` (after 0.2.0). `null` for a layout that is not read (centred master, a plugin's). |
 | `layout_confidence` | number \| null | v2 | 0.0–1.0: how cleanly the windows tiled the workspace. `0.0` when no tree was read. `best-effort` restores rebuild trees at or above `layout_min_confidence`. |
 
 ### LayoutNode
 
 Tagged by `node`:
 
-- `{"node": "leaf", "client": 3}` — the window at `clients[3]`.
+- `{"node": "leaf", "client": 3}` — the window at `clients[3]`, or the group
+  it is the first tab of: a group is one tile.
 - `{"node": "split", "axis": "horizontal" | "vertical", "ratio": 0.6, "a": …, "b": …}`
   — `horizontal` puts `a` left of `b`, `vertical` puts `a` above `b`; `ratio`
   is the share of the box `a` takes. For master layouts the tree is
   geometric too: the masters are the side `layout_kind` names.
+
+### LayoutColumn
+
+`{"width": 0.5, "clients": [3, 4]}` — its width as a share of the screen's,
+and its windows top to bottom, named as a tree's leaves are.
 
 ### Client
 
@@ -101,6 +108,7 @@ Tagged by `node`:
 | `focus_history_id` | integer | v1 | 0 is the window that had focus. |
 | `group` | integer \| null | v1 | Windows sharing a value were one group. Rebuilt as a group with `[restore] groups = "regroup"`, separate windows otherwise. |
 | `group_position` | integer \| null | v2 | Its tab in that group, 0 first, as the group bar ordered them. |
+| `group_shown` | boolean | v2, after 0.2.0 | Whether it was the tab in front. Absent when not. |
 | `identity` | Identity | v2 | Diagnostics; see below. |
 | `launch` | Launch | v1 | How to bring it back. |
 

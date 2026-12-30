@@ -1,8 +1,9 @@
 //! A privacy-preserving comparison between a saved session and live windows.
 
+use crate::compositor::alike;
 use crate::config::Config;
 use crate::hyprctl::HyprClient;
-use crate::layout::{self, LayoutOptions, Rect};
+use crate::layout::{self, LayoutOptions};
 use crate::matching;
 use crate::session::{Session, SessionClient};
 use std::collections::{BTreeMap, HashMap};
@@ -45,8 +46,9 @@ pub fn as_desktop(session: &Session) -> Vec<HyprClient> {
     session
         .clients
         .iter()
-        .map(|c| HyprClient {
-            address: c.address.clone(),
+        .enumerate()
+        .map(|(i, c)| HyprClient {
+            address: address(session, i),
             class: c.class.clone(),
             initial_class: c.initial_class.clone(),
             title: c.title.clone(),
@@ -62,9 +64,31 @@ pub fn as_desktop(session: &Session) -> Vec<HyprClient> {
             // Any real one: 0 means a window without a process.
             pid: 1,
             mapped: true,
-            grouped: vec![],
+            // Members of a group by address, as far as they were recorded.
+            grouped: members(session, c),
+            visible: c.group.is_none() || c.group_shown,
+            tags: vec![],
         })
         .collect()
+}
+
+fn members(session: &Session, client: &SessionClient) -> Vec<String> {
+    let Some(group) = client.group else {
+        return vec![];
+    };
+    let mut tabs: Vec<usize> = (0..session.clients.len())
+        .filter(|&i| session.clients[i].group == Some(group))
+        .collect();
+    tabs.sort_by_key(|&i| session.clients[i].group_position);
+    tabs.into_iter().map(|i| address(session, i)).collect()
+}
+
+/// A saved window's address, or something as good where none was kept.
+fn address(session: &Session, client: usize) -> String {
+    match session.clients[client].address.as_str() {
+        "" => format!("saved-{client}"),
+        a => a.to_string(),
+    }
 }
 
 /// Pair saved and live windows the way restore does, then report what is
@@ -72,8 +96,8 @@ pub fn as_desktop(session: &Session) -> Vec<HyprClient> {
 /// in pairing, as they do in restore, but never appear in the result, and
 /// command lines and paths are not looked at.
 ///
-/// With `layout`, each workspace that has a saved split tree is also compared
-/// with the tree its windows are in now.
+/// With `layout`, each workspace whose tiling was saved is also compared with
+/// how its windows are tiled now.
 pub fn compare(
     saved: &Session,
     live: &[HyprClient],
@@ -139,11 +163,11 @@ pub fn compare(
     }
 }
 
-/// Workspaces whose saved tree no longer describes their windows.
+/// Workspaces whose saved tiling no longer describes their windows.
 ///
-/// Only where every window of the tree is open, tiled, on that workspace:
-/// anything else is already reported as missing or moved, and a tree over
-/// half its windows says nothing.
+/// Only where every window of it is open, tiled, on that workspace: anything
+/// else is already reported as missing or moved, and a tree over half its
+/// windows says nothing.
 fn layout_drift(
     saved: &Session,
     now: &HashMap<usize, &HyprClient>,
@@ -151,24 +175,32 @@ fn layout_drift(
 ) -> Vec<LayoutDrift> {
     let mut out = Vec::new();
     for ws in &saved.workspaces {
-        let Some(tree) = &ws.layout else {
+        let Some(wanted) = layout::saved(ws) else {
             continue;
         };
-        let rects: Option<Vec<(usize, Rect)>> = layout::leaves(tree)
-            .into_iter()
-            .map(|i| {
-                now.get(&i)
-                    .filter(|w| w.workspace.same(&ws.workspace) && !w.floating)
-                    .map(|w| (i, Rect::new(w.at, w.size)))
-            })
+        let here: Vec<(usize, &HyprClient)> = (0..saved.clients.len())
+            .filter_map(|i| Some((i, *now.get(&i)?)))
+            .filter(|(_, w)| w.workspace.same(&ws.workspace) && !w.floating)
             .collect();
-        let Some(rects) = rects else {
+        let tiles = wanted.tiles();
+        if !tiles.iter().all(|t| here.iter().any(|(i, _)| i == *t)) {
             continue;
-        };
-        let what = match layout::infer(&rects, opts) {
+        }
+        let mut opts = opts.on(&ws.workspace);
+        // Only the monitor would say how wide a column is, and that a
+        // window behind a fullscreen one is where it was.
+        if !opts.suits(ws.layout_kind.as_deref().unwrap_or_default())
+            || !ws.columns.is_empty()
+            || here.iter().any(|(_, w)| w.fullscreen > 0)
+        {
+            continue;
+        }
+        opts.elsewhere.clear();
+        let reading = layout::read(&ws.workspace, &here, None, &opts);
+        let what = match reading.and_then(|r| r.arrangement()) {
             None => "its windows no longer tile it",
-            Some(current) if layout::same(tree, &current.tree, 0.05) => continue,
-            Some(current) if layout::same(tree, &current.tree, 1.0) => "split ratios differ",
+            Some(current) if alike(&wanted, &current, 0.05) => continue,
+            Some(current) if alike(&wanted, &current, 1.0) => "split ratios differ",
             Some(_) => "arrangement differs",
         };
         out.push(LayoutDrift {
@@ -222,6 +254,7 @@ mod tests {
             focus_history_id: 0,
             group: None,
             group_position: None,
+            group_shown: false,
             identity: Default::default(),
             launch: LaunchInfo {
                 argv: vec![],
@@ -250,6 +283,8 @@ mod tests {
             pid: 1,
             mapped: true,
             grouped: vec![],
+            visible: true,
+            tags: vec![],
         }
     }
 
@@ -365,6 +400,7 @@ mod tests {
             workspace: WorkspaceRef::new(1, "1"),
             monitor: String::new(),
             layout: Some(node(Axis::Horizontal, 0.5, leaf(0), leaf(1))),
+            columns: vec![],
             layout_kind: Some("dwindle".into()),
             layout_confidence: Some(1.0),
         }];

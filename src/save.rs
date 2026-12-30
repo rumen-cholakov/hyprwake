@@ -204,6 +204,8 @@ mod tests {
             pid: 10,
             mapped: true,
             grouped: vec![],
+            visible: true,
+            tags: vec![],
         };
         let mut proc = MockProcessInfo::default();
         proc.add(10, "foot", &["foot"], "/w");
@@ -290,6 +292,7 @@ mod tests {
                     focus_history_id: 0,
                     group: None,
                     group_position: None,
+                    group_shown: false,
                     identity: Default::default(),
                     launch: LaunchInfo {
                         argv: vec![format!("app{i}")],
