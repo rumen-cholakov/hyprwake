@@ -17,9 +17,9 @@
 //! workspace's are there, it is tiled as it was in one step.
 
 use crate::compositor::{alike, Action, Arrangement, Geometry};
+use crate::compositor::{Compositor, CompositorError, Window};
 use crate::config::Config;
-use crate::hyprctl::{HyprClient, HyprctlClient, HyprctlError};
-use crate::layout::{self, LayoutOptions};
+use crate::layout::{self, Tiling};
 use crate::logging::log;
 use crate::lua::shell_join;
 pub use crate::plan::RestorePlan;
@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, thiserror::Error)]
 pub enum RestoreError {
     #[error("{0}")]
-    Hyprctl(#[from] HyprctlError),
+    Compositor(#[from] CompositorError),
     #[error(
         "the desktop already has {0} windows open, and restoring would double them. \
          `--missing-only` opens what is not there yet, `--layout-only` puts what is there \
@@ -100,17 +100,17 @@ pub struct RestoreReport {
 pub struct Prepared {
     pub plan: RestorePlan,
     session: Session,
-    initial: Vec<HyprClient>,
+    initial: Vec<Window>,
 }
 
 /// Decide a restore against the desktop as it is. Changes nothing.
 pub fn prepare(
     session: &Session,
-    hyprctl: &dyn HyprctlClient,
+    desktop: &dyn Compositor,
     config: &Config,
     opts: &RestoreOptions,
 ) -> Result<Prepared, RestoreError> {
-    let initial = live_windows(hyprctl, config)?;
+    let initial = live_windows(desktop, config)?;
     // Merging with a populated desktop is the point of these two, so they
     // do not trip the guard that exists to stop one being duplicated.
     let merges = opts.missing_only || opts.layout_only;
@@ -123,7 +123,7 @@ pub fn prepare(
         return Err(RestoreError::DesktopPopulated(initial.len()));
     }
     let (plan, session) =
-        plan_against(session, &initial, hyprctl, config, opts, config.use_uwsm())?;
+        plan_against(session, &initial, desktop, config, opts, config.use_uwsm())?;
     Ok(Prepared {
         plan,
         session,
@@ -139,7 +139,7 @@ impl Prepared {
 
     pub fn run(
         self,
-        hyprctl: &dyn HyprctlClient,
+        desktop: &dyn Compositor,
         config: &Config,
         opts: &RestoreOptions,
     ) -> RestoreReport {
@@ -156,7 +156,7 @@ impl Prepared {
         let report = Executor::new(
             &self.plan,
             &self.session,
-            hyprctl,
+            desktop,
             config,
             opts,
             self.initial,
@@ -172,27 +172,27 @@ impl Prepared {
 
 pub fn restore_session(
     session: &Session,
-    hyprctl: &dyn HyprctlClient,
+    desktop: &dyn Compositor,
     config: &Config,
     opts: &RestoreOptions,
 ) -> Result<RestoreReport, RestoreError> {
-    let prepared = prepare(session, hyprctl, config, opts)?;
+    let prepared = prepare(session, desktop, config, opts)?;
     Ok(if opts.dry_run {
         prepared.render(opts)
     } else {
-        prepared.run(hyprctl, config, opts)
+        prepared.run(desktop, config, opts)
     })
 }
 
 fn plan_against(
     session: &Session,
-    initial: &[HyprClient],
-    hyprctl: &dyn HyprctlClient,
+    initial: &[Window],
+    desktop: &dyn Compositor,
     config: &Config,
     opts: &RestoreOptions,
     use_uwsm: bool,
 ) -> Result<(RestorePlan, Session), RestoreError> {
-    let monitors = match hyprctl.get_monitors() {
+    let monitors = match desktop.outputs() {
         Ok(monitors) => Some(monitors),
         Err(e) => {
             log(format!("monitors: query failed: {e}"));
@@ -223,7 +223,7 @@ fn plan_against(
     // An address from another run of the compositor may by now be some other
     // window's.
     let mut session = session;
-    if session.instance.is_none() || session.instance != hyprctl.instance() {
+    if session.instance.is_none() || session.instance != desktop.instance() {
         for client in &mut session.clients {
             client.address.clear();
         }
@@ -298,13 +298,13 @@ fn relaunch_external(session: &Session, config: &Config) -> (Session, Vec<Step>)
 struct Executor<'a> {
     plan: &'a RestorePlan,
     session: &'a Session,
-    hyprctl: &'a dyn HyprctlClient,
+    desktop: &'a dyn Compositor,
     config: &'a Config,
     opts: &'a RestoreOptions,
     report: RestoreReport,
 
     /// Windows open before the restore, until the sweep takes them as known.
-    initial: Vec<HyprClient>,
+    initial: Vec<Window>,
     /// The window each saved client turned into, as far as is known.
     paired: HashMap<usize, String>,
     /// Steps carried out before their turn, as soon as their windows had all
@@ -322,7 +322,7 @@ struct Executor<'a> {
     on_workspace: HashMap<String, usize>,
     last_tiled: Option<String>,
 
-    explained_config_manager: bool,
+    explained: bool,
     began: Instant,
     /// Set once it is known whether someone is already using the desktop,
     /// in which case where they are looking is left alone.
@@ -333,10 +333,10 @@ impl<'a> Executor<'a> {
     fn new(
         plan: &'a RestorePlan,
         session: &'a Session,
-        hyprctl: &'a dyn HyprctlClient,
+        desktop: &'a dyn Compositor,
         config: &'a Config,
         opts: &'a RestoreOptions,
-        initial: Vec<HyprClient>,
+        initial: Vec<Window>,
     ) -> Self {
         let mut on_workspace: HashMap<String, usize> = HashMap::new();
         for window in &initial {
@@ -345,7 +345,7 @@ impl<'a> Executor<'a> {
         Executor {
             plan,
             session,
-            hyprctl,
+            desktop,
             config,
             opts,
             report: RestoreReport {
@@ -360,7 +360,7 @@ impl<'a> Executor<'a> {
             fullscreen: Vec::new(),
             on_workspace,
             last_tiled: None,
-            explained_config_manager: false,
+            explained: false,
             began: Instant::now(),
             in_use: None,
         }
@@ -476,8 +476,8 @@ impl<'a> Executor<'a> {
 
     // ── what the desktop looks like ──
 
-    fn windows(&self) -> Vec<HyprClient> {
-        live_windows(self.hyprctl, self.config).unwrap_or_default()
+    fn windows(&self) -> Vec<Window> {
+        live_windows(self.desktop, self.config).unwrap_or_default()
     }
 
     /// Where the plan puts a saved window: where it was saved, unless its
@@ -505,21 +505,14 @@ impl<'a> Executor<'a> {
         self.detail(|| format!("spawn {class} → {workspace}"));
     }
 
-    fn launch_failed(&mut self, class: &str, e: &HyprctlError) {
+    fn launch_failed(&mut self, class: &str, e: &CompositorError) {
         self.report.failed += 1;
         self.report.details.push(format!("FAIL spawn {class}: {e}"));
         log(format!("spawn failed for {class}: {e}"));
-        // Every restore call is a Lua dispatcher. A Hyprland on a legacy
-        // hyprland.conf rejects all of them, and a failure per window hides
-        // that there is one cause.
-        if !self.explained_config_manager && e.to_string().contains("Invalid dispatcher") {
-            self.explained_config_manager = true;
-            self.announce(
-                "this Hyprland is not running the Lua config manager, which every restore call \
-                 needs: Hyprland 0.55 or later with a hyprland.lua config. Nothing launched is \
-                 at fault."
-                    .to_string(),
-            );
+        // A failure per window hides that there is one cause.
+        if let Some(why) = self.desktop.explain(e).filter(|_| !self.explained) {
+            self.explained = true;
+            self.announce(format!("{why} Nothing launched is at fault."));
         }
     }
 
@@ -559,7 +552,7 @@ impl<'a> Executor<'a> {
         } else {
             self.stagger();
         }
-        match self.hyprctl.perform(call) {
+        match self.desktop.perform(call) {
             Ok(()) => {
                 if tiled {
                     *self.on_workspace.entry(workspace.to_string()).or_default() += 1;
@@ -573,7 +566,7 @@ impl<'a> Executor<'a> {
 
     fn spawn_profile(&mut self, name: &str, call: &Action) {
         self.stagger();
-        match self.hyprctl.perform(call) {
+        match self.desktop.perform(call) {
             Ok(()) => self.report.spawned += 1,
             Err(e) => {
                 self.report.failed += 1;
@@ -631,9 +624,9 @@ impl<'a> Executor<'a> {
             format!(" without {}, which did not open", absent.join(", "))
         };
 
-        let opts = LayoutOptions::read(self.hyprctl);
+        let tiling = self.desktop.tiling();
         let kind = saved.layout_kind.as_deref().unwrap_or_default();
-        let result = match self.standing(&there, saved, &opts) {
+        let result = match self.standing(&there, saved, &tiling) {
             Err(why) => Err(why),
             Ok(Some(now)) if alike(&there, &now, 0.01) => {
                 return self.detail(|| format!("layout on workspace {workspace} already as saved"))
@@ -643,7 +636,7 @@ impl<'a> Executor<'a> {
                     "layout: tiling workspace {workspace} as {kind} with {} tiles",
                     there.tiles().len()
                 ));
-                self.tile(workspace, &there, saved, &opts)
+                self.tile(workspace, &there, saved, &tiling)
             }
         };
         match result {
@@ -668,19 +661,19 @@ impl<'a> Executor<'a> {
         workspace: &str,
         wanted: &Arrangement<String>,
         saved: &crate::session::Workspace,
-        opts: &LayoutOptions,
+        tiling: &Tiling,
     ) -> Result<(), String> {
         let mut problem = String::new();
         for carefully in [false, true] {
-            let asked = self.hyprctl.perform(&Action::Arrange {
+            let asked = self.desktop.perform(&Action::Arrange {
                 workspace: workspace.to_string(),
                 windows: wanted.clone(),
                 carefully,
             });
             if let Err(e) = asked {
-                problem = format!("Hyprland refused: {e}");
+                problem = format!("the compositor refused: {e}");
             } else {
-                match self.standing(wanted, saved, opts)? {
+                match self.standing(wanted, saved, tiling)? {
                     Some(now) if alike(wanted, &now, 0.03) => return Ok(()),
                     // What was asked for is done; the rest is a matter of
                     // sizes some window insists on.
@@ -716,21 +709,15 @@ impl<'a> Executor<'a> {
         &self,
         wanted: &Arrangement<String>,
         saved: &crate::session::Workspace,
-        opts: &LayoutOptions,
+        tiling: &Tiling,
     ) -> Result<Option<Arrangement<String>>, String> {
         let kind = saved.layout_kind.as_deref().unwrap_or_default();
-        let here = opts.on(&saved.workspace);
-        if !here.suits(kind) {
-            return Err(format!(
-                "it was tiled as {kind}, and is {} now",
-                here.kind().unwrap_or(here.layout)
-            ));
-        }
+        tiling.suits(&saved.workspace, kind)?;
         let live = self
-            .hyprctl
-            .get_clients()
+            .desktop
+            .windows()
             .map_err(|e| format!("its windows could not be read: {e}"))?;
-        let tiled: Vec<(usize, &HyprClient)> = live
+        let tiled: Vec<(usize, &Window)> = live
             .iter()
             .filter(|w| w.workspace.same(&saved.workspace) && !w.floating && w.mapped)
             .enumerate()
@@ -739,7 +726,7 @@ impl<'a> Executor<'a> {
             return Err("one of its windows is fullscreen".into());
         }
         // One window of each tile that is wanted.
-        let tile_of = |w: &HyprClient| {
+        let tile_of = |w: &Window| {
             let names = |t: &&&String| **t == &w.address || w.grouped.contains(t);
             wanted.tiles().iter().find(names).map(|t| t.to_string())
         };
@@ -750,9 +737,9 @@ impl<'a> Executor<'a> {
             ));
         }
         let monitor = tiled.first().map(|(_, w)| w.monitor);
-        let monitors = self.hyprctl.get_monitors().unwrap_or_default();
+        let monitors = self.desktop.outputs().unwrap_or_default();
         let monitor = monitors.iter().find(|m| Some(m.id) == monitor);
-        let now = layout::read(&saved.workspace, &tiled, monitor, opts);
+        let now = tiling.read(&saved.workspace, &tiled, monitor);
         Ok(now
             .and_then(|r| r.arrangement())
             .and_then(|a| a.keep(|i| tile_of(tiled[*i].1))))
@@ -765,7 +752,7 @@ impl<'a> Executor<'a> {
             .partition(|(w, _)| w == workspace);
         self.fullscreen = later;
         for (_, call) in now {
-            if let Err(e) = self.hyprctl.perform(&call) {
+            if let Err(e) = self.desktop.perform(&call) {
                 self.note(format!("FAIL fullscreen on workspace {workspace}: {e}"));
             }
         }
@@ -787,7 +774,7 @@ impl<'a> Executor<'a> {
         let result = if there.len() < 2 {
             Err(format!("{} did not open", absent.join(", ")))
         } else {
-            self.hyprctl
+            self.desktop
                 .perform(&Action::Group {
                     shown: there.iter().position(|(t, _)| *t == shown).unwrap_or(0),
                     tabs: there.into_iter().map(|(_, address)| address).collect(),
@@ -831,7 +818,7 @@ impl<'a> Executor<'a> {
         }
         let mut ok = true;
         for call in &calls {
-            if let Err(e) = self.hyprctl.perform(call) {
+            if let Err(e) = self.desktop.perform(call) {
                 ok = false;
                 self.note(format!("FAIL place {class}: {e}"));
             }
@@ -861,7 +848,7 @@ impl<'a> Executor<'a> {
 
         while !pending.is_empty() && Instant::now() < deadline {
             sleep(poll);
-            let now = match live_windows(self.hyprctl, self.config) {
+            let now = match live_windows(self.desktop, self.config) {
                 Ok(w) => w,
                 Err(e) => {
                     log(format!("sweep: query failed: {e}"));
@@ -917,7 +904,7 @@ impl<'a> Executor<'a> {
         }
     }
 
-    fn pair(&mut self, index: usize, saved: &SessionClient, window: &HyprClient, how: &str) {
+    fn pair(&mut self, index: usize, saved: &SessionClient, window: &Window, how: &str) {
         self.paired.insert(index, window.address.clone());
         self.note(format!(
             "paired {} → {} ({how})",
@@ -925,7 +912,7 @@ impl<'a> Executor<'a> {
         ));
         for tag in &window.tags {
             if let Some(mark) = tag.strip_suffix('*').filter(|t| t.starts_with(MARK)) {
-                let _ = self.hyprctl.perform(&Action::Unmark {
+                let _ = self.desktop.perform(&Action::Unmark {
                     window: window.address.clone(),
                     mark: mark.to_string(),
                 });
@@ -941,7 +928,7 @@ impl<'a> Executor<'a> {
     ///
     /// Not for a program that reopens windows of its own: those all carry
     /// the mark of the one launch, and their titles say more.
-    fn marked_as(&self, window: &HyprClient, pending: &[(usize, SessionClient)]) -> Option<usize> {
+    fn marked_as(&self, window: &Window, pending: &[(usize, SessionClient)]) -> Option<usize> {
         let at = pending
             .iter()
             .position(|(i, _)| window.tags.iter().any(|t| is_mark(t, *i)))?;
@@ -966,7 +953,7 @@ impl<'a> Executor<'a> {
         if reason.is_some() {
             log(format!("workspace {workspace} → {monitor}{why}"));
         }
-        match self.hyprctl.perform(call) {
+        match self.desktop.perform(call) {
             Ok(()) => {
                 self.report.monitors_placed += 1;
                 self.detail(|| format!("workspace {workspace} → {monitor}{why}"));
@@ -981,7 +968,7 @@ impl<'a> Executor<'a> {
         if self.in_use() {
             return;
         }
-        match self.hyprctl.perform(call) {
+        match self.desktop.perform(call) {
             Ok(()) => self.report.focus_restored = true,
             Err(e) => log(format!("focus: {e}")),
         }
@@ -1037,11 +1024,7 @@ impl<'a> Executor<'a> {
         .is_some()
     }
 
-    fn poll_windows<T>(
-        &self,
-        budget_ms: u64,
-        look: impl Fn(&[HyprClient]) -> Option<T>,
-    ) -> Option<T> {
+    fn poll_windows<T>(&self, budget_ms: u64, look: impl Fn(&[Window]) -> Option<T>) -> Option<T> {
         let deadline = Instant::now() + Duration::from_millis(budget_ms);
         loop {
             if let Some(found) = look(&self.windows()) {
@@ -1082,7 +1065,7 @@ fn is_mark(tag: &str, client: usize) -> bool {
 }
 
 /// Whether a window still needs correcting to be as it was saved.
-pub fn needs_placement(saved: &SessionClient, window: &HyprClient) -> bool {
+pub fn needs_placement(saved: &SessionClient, window: &Window) -> bool {
     let misplaced = !saved.workspace.same(&window.workspace);
     let geometry_off =
         saved.floating && (!window.floating || window.at != saved.at || window.size != saved.size);
@@ -1199,12 +1182,9 @@ pub fn placement(client: &SessionClient, address: &str) -> Vec<Action> {
 }
 
 /// The windows that count: on screen, and not ones the config ignores.
-fn live_windows(
-    hyprctl: &dyn HyprctlClient,
-    config: &Config,
-) -> Result<Vec<HyprClient>, RestoreError> {
-    Ok(hyprctl
-        .get_clients()?
+fn live_windows(desktop: &dyn Compositor, config: &Config) -> Result<Vec<Window>, RestoreError> {
+    Ok(desktop
+        .windows()?
         .into_iter()
         .filter(|c| c.is_restorable() && !config.is_ignored(&c.class))
         .collect())
@@ -1213,8 +1193,8 @@ fn live_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hyprctl::mock::MockHyprctl;
-    use crate::hyprctl::HyprClient;
+    use crate::compositor::Window;
+    use crate::hyprland::mock::MockHyprland;
     use crate::session::{BrowserProfile, LaunchInfo};
     use chrono::Utc;
 
@@ -1257,14 +1237,14 @@ mod tests {
         }
     }
 
-    fn live_renamed(class: &str, initial: &str, ws: (i32, &str), addr: &str) -> HyprClient {
+    fn live_renamed(class: &str, initial: &str, ws: (i32, &str), addr: &str) -> Window {
         let mut c = live(class, ws, addr);
         c.initial_class = initial.to_string();
         c
     }
 
-    fn live(class: &str, ws: (i32, &str), addr: &str) -> HyprClient {
-        HyprClient {
+    fn live(class: &str, ws: (i32, &str), addr: &str) -> Window {
+        Window {
             address: addr.to_string(),
             class: class.to_string(),
             initial_class: class.to_string(),
@@ -1349,11 +1329,11 @@ mod tests {
         }
     }
 
-    impl HyprctlClient for SlowMaps {
-        fn get_clients(&self) -> Result<Vec<HyprClient>, crate::hyprctl::HyprctlError> {
+    impl Compositor for SlowMaps {
+        fn windows(&self) -> Result<Vec<Window>, crate::compositor::CompositorError> {
             *self.polls.borrow_mut() += 1;
             let now = *self.polls.borrow();
-            let mapped: Vec<HyprClient> = self
+            let mapped: Vec<Window> = self
                 .launched
                 .borrow()
                 .iter()
@@ -1366,12 +1346,22 @@ mod tests {
                 .push(format!("poll sees {}", mapped.len()));
             Ok(mapped)
         }
-        fn get_monitors(
+        fn outputs(
             &self,
-        ) -> Result<Vec<crate::hyprctl::HyprMonitor>, crate::hyprctl::HyprctlError> {
+        ) -> Result<Vec<crate::compositor::Output>, crate::compositor::CompositorError> {
             Ok(vec![])
         }
-        fn dispatch(&self, call: &str) -> Result<(), crate::hyprctl::HyprctlError> {
+        fn name(&self) -> &'static str {
+            "a slow one"
+        }
+        fn command(&self) -> &'static str {
+            ""
+        }
+        fn spell(&self, action: &Action) -> String {
+            crate::hyprland::call(action)
+        }
+        fn perform(&self, action: &Action) -> Result<(), crate::compositor::CompositorError> {
+            let call = &self.spell(action);
             let Some(class) = self
                 .delays
                 .keys()
@@ -1389,7 +1379,7 @@ mod tests {
             self.log.borrow_mut().push(format!("launch {class}"));
             Ok(())
         }
-        fn get_hyprland_version(&self) -> Result<String, crate::hyprctl::HyprctlError> {
+        fn version(&self) -> Result<String, crate::compositor::CompositorError> {
             Ok("0.56.2".into())
         }
     }
@@ -1587,7 +1577,7 @@ profile_workspaces = { "Profile 1" = "3" }
         s
     }
 
-    fn mixed_arrivals() -> Vec<HyprClient> {
+    fn mixed_arrivals() -> Vec<Window> {
         let mut arrivals = vec![
             live("foot", (1, "1"), "0xa"),
             live("code", (9, "9"), "0xb"), // landed on the wrong workspace
@@ -1603,7 +1593,7 @@ profile_workspaces = { "Profile 1" = "3" }
     struct Case {
         name: &'static str,
         session: Session,
-        frames: Vec<Vec<HyprClient>>,
+        frames: Vec<Vec<Window>>,
         config: Config,
         opts: RestoreOptions,
         reject: bool,
@@ -1681,7 +1671,7 @@ profile_workspaces = { "Profile 1" = "3" }
     }
 
     fn record(case: &Case, dry_run: bool) -> serde_json::Value {
-        let mut hypr = MockHyprctl::new(case.frames.clone());
+        let mut hypr = MockHyprland::new(case.frames.clone());
         if case.reject {
             hypr.reject = Some("nope".to_string());
         }
@@ -1750,7 +1740,7 @@ profile_workspaces = { "Profile 1" = "3" }
 
     #[test]
     fn topology_saved_refuses_when_a_saved_monitor_is_gone() {
-        let mut hypr = MockHyprctl::new(vec![vec![]]);
+        let mut hypr = MockHyprland::new(vec![vec![]]);
         hypr.monitors = crate::topology::tests::monitors("laptop");
         let opts = RestoreOptions {
             saved_topology: true,
@@ -1767,7 +1757,7 @@ profile_workspaces = { "Profile 1" = "3" }
 
     #[test]
     fn topology_saved_follows_the_same_monitors_to_new_ports() {
-        let mut hypr = MockHyprctl::new(vec![vec![]]);
+        let mut hypr = MockHyprland::new(vec![vec![]]);
         hypr.monitors = crate::topology::tests::monitors("docked-elsewhere");
         let opts = RestoreOptions {
             saved_topology: true,
@@ -1790,7 +1780,7 @@ profile_workspaces = { "Profile 1" = "3" }
     #[test]
     fn the_sweep_places_a_carried_window_where_the_plan_fitted_it() {
         let arrived = live("obsidian", (3, "3"), "0xc");
-        let mut hypr = MockHyprctl::new(vec![vec![], vec![arrived]]);
+        let mut hypr = MockHyprland::new(vec![vec![], vec![arrived]]);
         hypr.monitors = crate::topology::tests::monitors("laptop");
         let mut cfg = fast_config();
         cfg.general.sweep_timeout_secs = 1;
@@ -1823,7 +1813,7 @@ profile_workspaces = { "Profile 1" = "3" }
 
     #[test]
     fn a_legacy_config_manager_is_named_once_not_blamed_on_each_window() {
-        let mut hypr = MockHyprctl::new(vec![vec![]]);
+        let mut hypr = MockHyprland::new(vec![vec![]]);
         hypr.reject = Some("Invalid dispatcher".to_string());
         let session = session_of(vec![saved("foot", (1, "1")), saved("code", (2, "2"))]);
         let report =
@@ -1845,8 +1835,8 @@ profile_workspaces = { "Profile 1" = "3" }
     /// ignore the first few.
     #[derive(Default)]
     struct Desk {
-        windows: RefCell<Vec<HyprClient>>,
-        coming: RefCell<Vec<(usize, HyprClient)>>,
+        windows: RefCell<Vec<Window>>,
+        coming: RefCell<Vec<(usize, Window)>>,
         polls: RefCell<usize>,
         after: HashMap<String, usize>,
         never: Vec<String>,
@@ -1865,13 +1855,13 @@ profile_workspaces = { "Profile 1" = "3" }
         }
         fn class(&self, address: &str) -> String {
             let windows = self.windows.borrow();
-            let of = |w: &&HyprClient| w.address == address;
+            let of = |w: &&Window| w.address == address;
             windows
                 .iter()
                 .find(of)
                 .map_or(address.into(), |w| w.class.clone())
         }
-        fn change(&self, address: &str, f: impl FnOnce(&mut HyprClient)) {
+        fn change(&self, address: &str, f: impl FnOnce(&mut Window)) {
             if let Some(w) = self
                 .windows
                 .borrow_mut()
@@ -1907,10 +1897,10 @@ profile_workspaces = { "Profile 1" = "3" }
         }
     }
 
-    type Asked<T> = Result<T, crate::hyprctl::HyprctlError>;
+    type Asked<T> = Result<T, crate::compositor::CompositorError>;
 
-    impl HyprctlClient for Desk {
-        fn get_clients(&self) -> Asked<Vec<HyprClient>> {
+    impl Compositor for Desk {
+        fn windows(&self) -> Asked<Vec<Window>> {
             *self.polls.borrow_mut() += 1;
             let now = *self.polls.borrow();
             let mut coming = self.coming.borrow_mut();
@@ -1921,14 +1911,19 @@ profile_workspaces = { "Profile 1" = "3" }
             }
             Ok(self.windows.borrow().clone())
         }
-        fn get_monitors(&self) -> Asked<Vec<crate::hyprctl::HyprMonitor>> {
+        fn outputs(&self) -> Asked<Vec<crate::compositor::Output>> {
             Ok(vec![])
         }
-        fn dispatch(&self, call: &str) -> Asked<()> {
-            self.log.borrow_mut().push(call.to_string());
-            Ok(())
+        fn name(&self) -> &'static str {
+            "a desk"
         }
-        fn get_hyprland_version(&self) -> Asked<String> {
+        fn command(&self) -> &'static str {
+            ""
+        }
+        fn spell(&self, action: &Action) -> String {
+            crate::hyprland::call(action)
+        }
+        fn version(&self) -> Asked<String> {
             Ok("0.56.2".into())
         }
         fn perform(&self, action: &Action) -> Asked<()> {
@@ -1981,7 +1976,7 @@ profile_workspaces = { "Profile 1" = "3" }
                     self.change(window, |w| w.fullscreen = 2);
                     format!("fullscreen {}", self.class(window))
                 }
-                other => crate::hyprctl::call(other),
+                other => crate::hyprland::call(other),
             };
             self.log.borrow_mut().push(line);
             Ok(())
@@ -2266,7 +2261,7 @@ profile_workspaces = { "Profile 1" = "3" }
             dir.path(),
             r#"req=$(cat); case "$req" in *'"folder":"Inbox"'*) echo '{"contract":1,"argv":["mailapp","--folder","Inbox"],"workspace":"name:mail"}';; *) exit 1;; esac"#,
         );
-        let hypr = MockHyprctl::new(vec![vec![]]);
+        let hypr = MockHyprland::new(vec![vec![]]);
         let opts = RestoreOptions {
             dry_run: true,
             verbose: true,
@@ -2292,7 +2287,7 @@ profile_workspaces = { "Profile 1" = "3" }
     fn a_failing_relaunch_helper_leaves_the_saved_argv() {
         let dir = tempfile::TempDir::new().unwrap();
         let (session, config) = external_restore(dir.path(), "exit 1");
-        let hypr = MockHyprctl::new(vec![vec![]]);
+        let hypr = MockHyprland::new(vec![vec![]]);
         let report = restore_session(&session, &hypr, &config, &RestoreOptions::default()).unwrap();
         assert!(
             hypr.calls()
@@ -2408,10 +2403,7 @@ profile_workspaces = { "Profile 1" = "3" }
     // The sweep's original pairing rules, kept as pins on the shared matcher
     // that replaced them; its own table lives in `matching`.
 
-    fn pick_match(
-        pending: &[&SessionClient],
-        window: &crate::hyprctl::HyprClient,
-    ) -> Option<usize> {
+    fn pick_match(pending: &[&SessionClient], window: &crate::compositor::Window) -> Option<usize> {
         crate::matching::best(pending, window).map(|(i, _)| i)
     }
 
@@ -2515,7 +2507,7 @@ profile_workspaces = { "Profile 1" = "3" }
             saved("google-chrome", (3, "3")),
         ]);
         // One foot is already up; the other foot and Chrome are not.
-        let hypr = MockHyprctl::new(vec![vec![live("foot", (1, "1"), "0xlive")]]);
+        let hypr = MockHyprland::new(vec![vec![live("foot", (1, "1"), "0xlive")]]);
         let report = restore_session(&session, &hypr, &fast_config(), &merging()).unwrap();
 
         assert_eq!(report.already_open, 1);
@@ -2534,7 +2526,7 @@ profile_workspaces = { "Profile 1" = "3" }
         let session = session_of(vec![saved("foot", (1, "1"))]);
         // The live window sits on the wrong workspace by the session's
         // reckoning, but the user put it there.
-        let hypr = MockHyprctl::new(vec![vec![live("foot", (7, "7"), "0xlive")]]);
+        let hypr = MockHyprland::new(vec![vec![live("foot", (7, "7"), "0xlive")]]);
         restore_session(&session, &hypr, &fast_config(), &merging()).unwrap();
         assert!(
             !hypr.calls().iter().any(|c| c.contains("window.move")),
@@ -2545,10 +2537,10 @@ profile_workspaces = { "Profile 1" = "3" }
     #[test]
     fn merging_is_allowed_on_a_populated_desktop() {
         let session = session_of(vec![saved("code", (1, "1"))]);
-        let busy: Vec<HyprClient> = (0..6)
+        let busy: Vec<Window> = (0..6)
             .map(|i| live("foot", (1, "1"), &format!("0x{i}")))
             .collect();
-        let hypr = MockHyprctl::new(vec![busy]);
+        let hypr = MockHyprland::new(vec![busy]);
         let report = restore_session(&session, &hypr, &fast_config(), &merging()).unwrap();
         assert_eq!(report.spawned, 1, "merging is the answer to a busy desktop");
     }
@@ -2557,7 +2549,7 @@ profile_workspaces = { "Profile 1" = "3" }
     fn a_second_window_of_a_class_is_still_launched() {
         // Two terminals were saved and one is open: the other is missing.
         let session = session_of(vec![saved("foot", (1, "1")), saved("foot", (2, "2"))]);
-        let hypr = MockHyprctl::new(vec![vec![live("foot", (1, "1"), "0xlive")]]);
+        let hypr = MockHyprland::new(vec![vec![live("foot", (1, "1"), "0xlive")]]);
         let report = restore_session(&session, &hypr, &fast_config(), &merging()).unwrap();
         assert_eq!(report.already_open, 1);
         assert_eq!(report.spawned, 1);
@@ -2591,7 +2583,7 @@ profile_workspaces = { "Profile 1" = "3" }
             scale: 1.0,
             position: [0, 0],
         }];
-        let hypr = MockHyprctl::new(vec![vec![]]);
+        let hypr = MockHyprland::new(vec![vec![]]);
         let report =
             restore_session(&session, &hypr, &fast_config(), &RestoreOptions::default()).unwrap();
         assert!(report.focus_restored);
@@ -2622,7 +2614,7 @@ profile_workspaces = { "Profile 1" = "3" }
             scale: 1.0,
             position: [0, 0],
         }];
-        let hypr = MockHyprctl::new(vec![vec![]]);
+        let hypr = MockHyprland::new(vec![vec![]]);
         restore_session(&session, &hypr, &fast_config(), &RestoreOptions::default()).unwrap();
         assert!(!hypr.calls().iter().any(|c| c.contains("special:magic")));
     }
@@ -2635,7 +2627,7 @@ profile_workspaces = { "Profile 1" = "3" }
         a.focus_history_id = 0;
         let session = session_of(vec![a]);
         // The window appears during the sweep, which is what lets focus name it.
-        let hypr = MockHyprctl::new(vec![vec![], vec![live("foot", (1, "1"), "0xfocus")]]);
+        let hypr = MockHyprland::new(vec![vec![], vec![live("foot", (1, "1"), "0xfocus")]]);
         restore_session(&session, &hypr, &config, &RestoreOptions::default()).unwrap();
         let calls = hypr.calls();
         let focus = calls.last().expect("a call was made");
@@ -2650,7 +2642,7 @@ profile_workspaces = { "Profile 1" = "3" }
         let mut a = saved("foot", (1, "1"));
         a.focus_history_id = 0;
         let session = session_of(vec![a]);
-        let hypr = MockHyprctl::new(vec![vec![]]); // nothing ever maps
+        let hypr = MockHyprland::new(vec![vec![]]); // nothing ever maps
         restore_session(&session, &hypr, &fast_config(), &RestoreOptions::default()).unwrap();
         assert!(!hypr.calls().iter().any(|c| c.contains("focus({ window")));
     }
@@ -2684,7 +2676,7 @@ profile_workspaces = { "Profile 1" = "3" }
         a.group = Some(0);
         b.group = Some(0);
         let session = session_of(vec![a, b]);
-        let hypr = MockHyprctl::new(vec![vec![]]);
+        let hypr = MockHyprland::new(vec![vec![]]);
         let opts = RestoreOptions {
             verbose: true,
             ..Default::default()
@@ -2759,7 +2751,7 @@ profile_workspaces = { "Profile 1" = "3" }
             on_monitor("foot", (1, "1"), "eDP-1"),
             on_monitor("code", (2, "2"), "eDP-1"),
         ]);
-        let hypr = MockHyprctl::new(vec![vec![]]); // mock reports monitor eDP-1
+        let hypr = MockHyprland::new(vec![vec![]]); // mock reports monitor eDP-1
         let report =
             restore_session(&session, &hypr, &fast_config(), &RestoreOptions::default()).unwrap();
         assert_eq!(report.monitors_placed, 2);
@@ -2776,7 +2768,7 @@ profile_workspaces = { "Profile 1" = "3" }
     fn a_detached_monitor_is_left_alone() {
         // The session was saved docked; this restore is on the road.
         let session = session_of(vec![on_monitor("foot", (1, "1"), "DP-9-not-attached")]);
-        let hypr = MockHyprctl::new(vec![vec![]]);
+        let hypr = MockHyprland::new(vec![vec![]]);
         let report =
             restore_session(&session, &hypr, &fast_config(), &RestoreOptions::default()).unwrap();
         assert_eq!(report.monitors_placed, 0);
@@ -2792,7 +2784,7 @@ profile_workspaces = { "Profile 1" = "3" }
             saved("foot", (1, "1")),
             saved("google-chrome", (2, "2")),
         ]);
-        let hypr = MockHyprctl::new(vec![vec![]]);
+        let hypr = MockHyprland::new(vec![vec![]]);
         let report =
             restore_session(&session, &hypr, &fast_config(), &RestoreOptions::default()).unwrap();
         assert_eq!(report.spawned, 2);
@@ -2812,7 +2804,7 @@ profile_workspaces = { "Profile 1" = "3" }
         let mut second = saved("google-chrome", (2, "2"));
         second.launch.spawn = false;
         let session = session_of(vec![saved("google-chrome", (1, "1")), second]);
-        let hypr = MockHyprctl::new(vec![vec![]]);
+        let hypr = MockHyprland::new(vec![vec![]]);
         let report =
             restore_session(&session, &hypr, &fast_config(), &RestoreOptions::default()).unwrap();
         assert_eq!(report.spawned, 1);
@@ -2821,10 +2813,10 @@ profile_workspaces = { "Profile 1" = "3" }
     #[test]
     fn restore_refuses_to_run_over_a_populated_desktop() {
         let session = session_of(vec![saved("foot", (1, "1"))]);
-        let busy: Vec<HyprClient> = (0..5)
+        let busy: Vec<Window> = (0..5)
             .map(|i| live("foot", (1, "1"), &format!("0x{i}")))
             .collect();
-        let hypr = MockHyprctl::new(vec![busy]);
+        let hypr = MockHyprland::new(vec![busy]);
         let err = restore_session(&session, &hypr, &fast_config(), &RestoreOptions::default())
             .unwrap_err();
         assert!(matches!(err, RestoreError::DesktopPopulated(5)));
@@ -2837,10 +2829,10 @@ profile_workspaces = { "Profile 1" = "3" }
     #[test]
     fn force_overrides_the_populated_desktop_check() {
         let session = session_of(vec![saved("foot", (1, "1"))]);
-        let busy: Vec<HyprClient> = (0..5)
+        let busy: Vec<Window> = (0..5)
             .map(|i| live("foot", (1, "1"), &format!("0x{i}")))
             .collect();
-        let hypr = MockHyprctl::new(vec![busy]);
+        let hypr = MockHyprland::new(vec![busy]);
         let opts = RestoreOptions {
             force: true,
             ..Default::default()
@@ -2851,7 +2843,7 @@ profile_workspaces = { "Profile 1" = "3" }
     #[test]
     fn dry_run_dispatches_nothing_but_reports_everything() {
         let session = session_of(vec![saved("foot", (1, "1"))]);
-        let hypr = MockHyprctl::new(vec![vec![]]);
+        let hypr = MockHyprland::new(vec![vec![]]);
         let opts = RestoreOptions {
             dry_run: true,
             verbose: true,
@@ -2869,7 +2861,7 @@ profile_workspaces = { "Profile 1" = "3" }
     #[test]
     fn a_failed_spawn_is_counted_and_reported() {
         let session = session_of(vec![saved("foot", (1, "1"))]);
-        let mut hypr = MockHyprctl::new(vec![vec![]]);
+        let mut hypr = MockHyprland::new(vec![vec![]]);
         hypr.reject = Some("unknown dispatcher".to_string());
         let report =
             restore_session(&session, &hypr, &fast_config(), &RestoreOptions::default()).unwrap();
@@ -2886,7 +2878,7 @@ profile_workspaces = { "Profile 1" = "3" }
         // The window shows up on workspace 1 although it was saved on 5:
         // the single-instance case the exec rules cannot reach.
         let session = session_of(vec![saved("google-chrome", (5, "5"))]);
-        let hypr = MockHyprctl::new(vec![
+        let hypr = MockHyprland::new(vec![
             vec![],                                         // pre-spawn snapshot
             vec![live("google-chrome", (1, "1"), "0xnew")], // sweep sees it
         ]);
@@ -2908,7 +2900,7 @@ profile_workspaces = { "Profile 1" = "3" }
         let mut config = fast_config();
         config.general.sweep_timeout_secs = 1;
         let session = session_of(vec![saved("foot", (3, "3"))]);
-        let hypr = MockHyprctl::new(vec![vec![], vec![live("foot", (3, "3"), "0xnew")]]);
+        let hypr = MockHyprland::new(vec![vec![], vec![live("foot", (3, "3"), "0xnew")]]);
         let report = restore_session(&session, &hypr, &config, &RestoreOptions::default()).unwrap();
         assert_eq!(report.placed, 0);
         assert_eq!(report.unmatched, 0);
@@ -2918,7 +2910,7 @@ profile_workspaces = { "Profile 1" = "3" }
     #[test]
     fn windows_that_never_appear_are_reported_as_unmatched() {
         let session = session_of(vec![saved("foot", (1, "1"))]);
-        let hypr = MockHyprctl::new(vec![vec![]]);
+        let hypr = MockHyprland::new(vec![vec![]]);
         let report =
             restore_session(&session, &hypr, &fast_config(), &RestoreOptions::default()).unwrap();
         assert_eq!(report.unmatched, 1);

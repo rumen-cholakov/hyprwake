@@ -1,11 +1,11 @@
 //! Turning the live desktop into a [`Session`].
 
 use crate::browsers;
+use crate::compositor::{Compositor, CompositorError, Output, Window};
 use crate::config::LayoutMode;
 use crate::config::{Config, TerminalConfig};
 use crate::external::{self, ExternalConfig};
-use crate::hyprctl::{HyprClient, HyprMonitor, HyprctlClient, HyprctlError};
-use crate::layout::{self, LayoutOptions};
+use crate::layout::Tiling;
 use crate::process::ProcessInfoProvider;
 use crate::provider::{CommandConfig, ProviderSet, ProviderSpec, Resolution};
 use crate::session::{
@@ -16,8 +16,8 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
-    #[error("hyprctl error: {0}")]
-    Hyprctl(#[from] HyprctlError),
+    #[error("{0}")]
+    Compositor(#[from] CompositorError),
 }
 
 /// Arguments that name a per-run temporary file. Replaying them would point
@@ -32,16 +32,14 @@ const ID_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3
 
 pub fn capture_session(
     name: &str,
-    hyprctl: &dyn HyprctlClient,
+    desktop: &dyn Compositor,
     process: &dyn ProcessInfoProvider,
     config: &Config,
 ) -> Result<Session, CaptureError> {
-    let raw_clients = hyprctl.get_clients()?;
-    let layout = (config.restore.layout != LayoutMode::Off).then(|| LayoutOptions::read(hyprctl));
-    let raw_monitors = hyprctl.get_monitors().unwrap_or_default();
-    let version = hyprctl
-        .get_hyprland_version()
-        .unwrap_or_else(|_| "unknown".to_string());
+    let raw_clients = desktop.windows()?;
+    let layout = (config.restore.layout != LayoutMode::Off).then(|| desktop.tiling());
+    let raw_monitors = desktop.outputs().unwrap_or_default();
+    let version = desktop.version().unwrap_or_else(|_| "unknown".to_string());
 
     let monitor_names: HashMap<i32, String> = raw_monitors
         .iter()
@@ -140,7 +138,7 @@ pub fn capture_session(
     Ok(Session {
         schema_version: session::SCHEMA_VERSION,
         created_by: env!("CARGO_PKG_VERSION").to_string(),
-        instance: hyprctl.instance(),
+        instance: desktop.instance(),
         scope: vec![],
         project: None,
         loaded_from: None,
@@ -157,8 +155,8 @@ pub fn capture_session(
 /// One entry per workspace the snapshot actually contains, in first-seen
 /// order.
 ///
-/// The monitor comes from the windows on it rather than from `hyprctl
-/// workspaces`, so a workspace with no windows produces no entry — there is
+/// The monitor comes from the windows on it rather than from
+/// the compositor's list, so a workspace with no windows produces no entry — there is
 /// nothing to restore onto it.
 ///
 /// With `layout`, each workspace also gets how its windows were tiled, the
@@ -166,9 +164,9 @@ pub fn capture_session(
 /// the restore mode; whether it is rebuilt is restore's decision.
 fn workspaces_of(
     clients: &[SessionClient],
-    live: &[HyprClient],
-    monitors: &[HyprMonitor],
-    layout: Option<&LayoutOptions>,
+    live: &[Window],
+    monitors: &[Output],
+    tiling: Option<&Tiling>,
 ) -> Vec<Workspace> {
     let mut seen: Vec<Workspace> = Vec::new();
     for client in clients {
@@ -184,18 +182,18 @@ fn workspaces_of(
             layout_confidence: None,
         });
     }
-    let Some(opts) = layout else {
+    let Some(tiling) = tiling else {
         return seen;
     };
     for ws in &mut seen {
-        let here: Vec<(usize, &HyprClient)> = clients
+        let here: Vec<(usize, &Window)> = clients
             .iter()
             .enumerate()
             .filter(|(_, c)| c.workspace.same(&ws.workspace))
             .filter_map(|(i, c)| Some((i, live.iter().find(|w| w.address == c.address)?)))
             .collect();
         let monitor = monitors.iter().find(|m| m.name == ws.monitor);
-        let Some(reading) = layout::read(&ws.workspace, &here, monitor, opts) else {
+        let Some(reading) = tiling.read(&ws.workspace, &here, monitor) else {
             continue;
         };
         if !reading.notes.is_empty() {
@@ -220,7 +218,7 @@ fn workspaces_of(
 /// identifies the group. The indices are per-snapshot; they exist so members
 /// can be recognised as belonging together, not to be matched across
 /// sessions.
-fn group_indices(clients: &[HyprClient]) -> HashMap<String, u32> {
+fn group_indices(clients: &[Window]) -> HashMap<String, u32> {
     let mut keys: Vec<String> = Vec::new();
     let mut out = HashMap::new();
     for client in clients {
@@ -258,11 +256,7 @@ impl<'a> Launches<'a> {
         }
     }
 
-    pub fn argv(
-        &self,
-        client: &HyprClient,
-        process: &dyn ProcessInfoProvider,
-    ) -> Option<Vec<String>> {
+    pub fn argv(&self, client: &Window, process: &dyn ProcessInfoProvider) -> Option<Vec<String>> {
         let resolution = self.providers.resolve(&client.class);
         launch_argv(client, process, self.config, &resolution)
             .map(|l| l.argv)
@@ -280,7 +274,7 @@ struct Launch {
 /// Dispatch on the mechanism the class resolved to. Adding a provider kind
 /// makes this `match` refuse to compile until the kind is handled.
 fn launch_argv(
-    client: &HyprClient,
+    client: &Window,
     process: &dyn ProcessInfoProvider,
     config: &Config,
     resolution: &Resolution<'_>,
@@ -301,7 +295,7 @@ fn launch_argv(
 /// window is still saved: with its own argv replayed, as if no provider
 /// claimed it, and the reason in the log.
 fn external_launch(
-    client: &HyprClient,
+    client: &Window,
     process: &dyn ProcessInfoProvider,
     key: &str,
     config: &ExternalConfig,
@@ -341,7 +335,7 @@ fn external_launch(
 /// was open, resumed where the program knows how, or else at its shell's
 /// directory.
 fn terminal_argv(
-    client: &HyprClient,
+    client: &Window,
     process: &dyn ProcessInfoProvider,
     config: &Config,
     term: &TerminalConfig,
@@ -403,7 +397,7 @@ fn terminal_argv(
 
 /// The window's own argv, replayed, with the provider's overrides applied.
 fn replayed_argv(
-    client: &HyprClient,
+    client: &Window,
     process: &dyn ProcessInfoProvider,
     command: &CommandConfig,
 ) -> Option<Vec<String>> {
@@ -549,10 +543,7 @@ fn apply_overrides(argv: &mut Vec<String>, app: &CommandConfig) {
 /// Read once per provider, not once per class: a provider claiming both
 /// `zen` and `zen-alpha` reads one `profiles.ini`, and reading it twice would
 /// reopen every profile twice.
-fn collect_browser_profiles(
-    clients: &[HyprClient],
-    providers: &ProviderSet,
-) -> Vec<BrowserProfile> {
+fn collect_browser_profiles(clients: &[Window], providers: &ProviderSet) -> Vec<BrowserProfile> {
     let mut open: Vec<&str> = clients
         .iter()
         .filter(|c| c.is_restorable())
@@ -594,19 +585,19 @@ mod tests {
     use super::*;
 
     fn relaunch_argv(
-        client: &HyprClient,
+        client: &Window,
         process: &dyn ProcessInfoProvider,
         config: &Config,
     ) -> Option<Vec<String>> {
         Launches::new(config).argv(client, process)
     }
     use crate::config::AppConfig;
-    use crate::hyprctl::mock::MockHyprctl;
+    use crate::hyprland::mock::MockHyprland;
     use crate::process::mock::MockProcessInfo;
     use crate::workspace::WorkspaceRef;
 
-    fn client(class: &str, pid: i32) -> HyprClient {
-        HyprClient {
+    fn client(class: &str, pid: i32) -> Window {
+        Window {
             address: format!("0x{pid}"),
             class: class.to_string(),
             initial_class: class.to_string(),
@@ -858,7 +849,7 @@ mod tests {
 
         let session = capture_session(
             "latest",
-            &MockHyprctl::new(vec![vec![a, b]]),
+            &MockHyprland::new(vec![vec![a, b]]),
             &proc,
             &config(),
         )
@@ -895,7 +886,7 @@ mod tests {
         }
         let session = capture_session(
             "latest",
-            &MockHyprctl::new(vec![vec![a, b, c, d]]),
+            &MockHyprland::new(vec![vec![a, b, c, d]]),
             &proc,
             &config(),
         )
@@ -913,8 +904,13 @@ mod tests {
         a.grouped = vec!["0xa".into()];
         let mut proc = MockProcessInfo::default();
         proc.add(1, "foot", &["foot"], "/home/user");
-        let session =
-            capture_session("latest", &MockHyprctl::new(vec![vec![a]]), &proc, &config()).unwrap();
+        let session = capture_session(
+            "latest",
+            &MockHyprland::new(vec![vec![a]]),
+            &proc,
+            &config(),
+        )
+        .unwrap();
         assert_eq!(session.clients[0].group, None);
     }
 
@@ -988,7 +984,7 @@ mod tests {
         proc.add(21, "foot", &["foot"], "/");
         proc.add(22, "foot", &["foot"], "/home/user");
 
-        let hypr = MockHyprctl::new(vec![vec![bar, hidden, client("foot", 22)]]);
+        let hypr = MockHyprland::new(vec![vec![bar, hidden, client("foot", 22)]]);
         let session = capture_session("latest", &hypr, &proc, &config()).unwrap();
         assert_eq!(session.clients.len(), 1);
         assert_eq!(session.clients[0].launch.argv[0], "foot");
@@ -998,7 +994,7 @@ mod tests {
     fn only_the_first_window_of_a_process_is_spawned() {
         let mut proc = MockProcessInfo::default();
         proc.add(90, "chrome", &["/opt/google/chrome/chrome"], "/home/user");
-        let hypr = MockHyprctl::new(vec![vec![
+        let hypr = MockHyprland::new(vec![vec![
             client("google-chrome", 90),
             client("google-chrome", 90),
         ]]);
@@ -1025,7 +1021,7 @@ mod tests {
         );
         let mut proc = MockProcessInfo::default();
         proc.add(80, "spotify", &["spotify"], "/");
-        let hypr = MockHyprctl::new(vec![vec![client("Spotify", 80)]]);
+        let hypr = MockHyprland::new(vec![vec![client("Spotify", 80)]]);
         let session = capture_session("latest", &hypr, &proc, &cfg).unwrap();
         assert_eq!(session.clients.len(), 1);
         assert!(!session.clients[0].launch.spawn);
@@ -1037,7 +1033,7 @@ mod tests {
         scratch.workspace = WorkspaceRef::new(-99, "special:magic");
         let mut proc = MockProcessInfo::default();
         proc.add(30, "foot", &["foot"], "/home/user");
-        let hypr = MockHyprctl::new(vec![vec![scratch]]);
+        let hypr = MockHyprland::new(vec![vec![scratch]]);
         let session = capture_session("latest", &hypr, &proc, &config()).unwrap();
         assert_eq!(
             session.clients[0].workspace.selector(),
@@ -1505,7 +1501,7 @@ mod tests {
         proc.add(10, "foot", &["foot"], "/w");
         proc.add(20, "obsidian", &["obsidian"], "/");
         proc.add(30, "spotify", &["spotify"], "/");
-        let hypr = MockHyprctl::new(vec![vec![
+        let hypr = MockHyprland::new(vec![vec![
             client("foot", 10),
             client("obsidian", 20),
             client("Spotify", 30),
@@ -1576,7 +1572,7 @@ exec_flag = "-e"
         );
         let mut proc = MockProcessInfo::default();
         proc.add(80, "mailapp", &["/usr/bin/mailapp", "--tray"], "/");
-        let hypr = MockHyprctl::new(vec![vec![client("mailapp", 80)]]);
+        let hypr = MockHyprland::new(vec![vec![client("mailapp", 80)]]);
         let session = capture_session("latest", &hypr, &proc, &cfg).unwrap();
         let launch = &session.clients[0].launch;
         assert_eq!(launch.argv, vec!["mailapp", "--folder", "Inbox"]);
@@ -1597,7 +1593,7 @@ exec_flag = "-e"
         );
         let mut proc = MockProcessInfo::default();
         proc.add(80, "mailapp", &["/usr/bin/mailapp", "--tray"], "/");
-        let hypr = MockHyprctl::new(vec![vec![client("mailapp", 80)]]);
+        let hypr = MockHyprland::new(vec![vec![client("mailapp", 80)]]);
         let session = capture_session("latest", &hypr, &proc, &cfg).unwrap();
         let launch = &session.clients[0].launch;
         assert_eq!(launch.argv, vec!["/usr/bin/mailapp", "--tray"]);
@@ -1709,7 +1705,7 @@ strip_args = ["-Dtmp.session"]
     fn monitor_ids_resolve_to_names() {
         let mut proc = MockProcessInfo::default();
         proc.add(40, "foot", &["foot"], "/home/user");
-        let hypr = MockHyprctl::new(vec![vec![client("foot", 40)]]);
+        let hypr = MockHyprland::new(vec![vec![client("foot", 40)]]);
         let session = capture_session("latest", &hypr, &proc, &config()).unwrap();
         assert_eq!(session.clients[0].monitor, "eDP-1");
     }

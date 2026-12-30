@@ -6,7 +6,7 @@
 //! wherever it is opened — another checkout, another machine.
 
 use crate::compositor::Action;
-use crate::hyprctl::{HyprClient, HyprctlClient};
+use crate::compositor::{Compositor, Window};
 use crate::logging::log;
 use crate::session::{LayoutNode, Session};
 use crate::workspace::WorkspaceRef;
@@ -83,7 +83,7 @@ fn renumbered(node: LayoutNode, moved_to: &HashMap<usize, usize>) -> Option<Layo
 
 /// Live windows a session's own are to be looked for among: those in its
 /// scope, or all of them.
-pub fn within_scope<'a>(session: &Session, live: &'a [HyprClient]) -> Vec<&'a HyprClient> {
+pub fn within_scope<'a>(session: &Session, live: &'a [Window]) -> Vec<&'a Window> {
     live.iter()
         .filter(|w| {
             session.scope.is_empty() || session.scope.iter().any(|name| names(&w.workspace, name))
@@ -171,13 +171,9 @@ pub fn set_current(state_dir: &Path, name: Option<&str>) {
 /// Ask windows to close, as their close button would, and wait for them.
 /// Returns the classes of those still there: a program with something
 /// unsaved asks about it, and that is for you to answer.
-pub fn close(
-    hyprctl: &dyn HyprctlClient,
-    windows: &[&HyprClient],
-    patience: Duration,
-) -> Vec<String> {
+pub fn close(desktop: &dyn Compositor, windows: &[&Window], patience: Duration) -> Vec<String> {
     for w in windows {
-        let asked = hyprctl.perform(&Action::Close {
+        let asked = desktop.perform(&Action::Close {
             window: w.address.clone(),
         });
         if let Err(e) = asked {
@@ -186,7 +182,7 @@ pub fn close(
     }
     let deadline = Instant::now() + patience;
     loop {
-        let open: HashSet<String> = match hyprctl.get_clients() {
+        let open: HashSet<String> = match desktop.windows() {
             Ok(live) => live.into_iter().map(|w| w.address).collect(),
             Err(_) => return vec![],
         };

@@ -22,7 +22,7 @@
 //! 4. **saved order**, which is what remains when nothing above separates
 //!    candidates. Such a pairing is reported as a guess.
 
-use crate::hyprctl::HyprClient;
+use crate::compositor::Window;
 use crate::session::SessionClient;
 use std::cmp::Ordering;
 use std::fmt;
@@ -56,7 +56,7 @@ pub enum TitleMatch {
 }
 
 /// The best saved entry in `pending` for `window`, as an index into it.
-pub fn best(pending: &[&SessionClient], window: &HyprClient) -> Option<(usize, Basis)> {
+pub fn best(pending: &[&SessionClient], window: &Window) -> Option<(usize, Basis)> {
     let mut found: Option<(usize, Rank)> = None;
     let mut tied = 0;
     for (i, saved) in pending.iter().enumerate() {
@@ -94,7 +94,7 @@ pub fn best(pending: &[&SessionClient], window: &HyprClient) -> Option<(usize, B
 /// first. Otherwise a stray window could take the entry saved on workspace 1
 /// before the window actually sitting on workspace 1 was looked at. Ties go
 /// to the earlier window, then the earlier entry.
-pub fn pair_all(saved: &[&SessionClient], live: &[&HyprClient]) -> Vec<Option<(usize, Basis)>> {
+pub fn pair_all(saved: &[&SessionClient], live: &[&Window]) -> Vec<Option<(usize, Basis)>> {
     let mut candidates: Vec<(Rank, usize, usize)> = Vec::new();
     for (w, window) in live.iter().enumerate() {
         for (s, entry) in saved.iter().enumerate() {
@@ -137,7 +137,7 @@ struct Rank {
     title: TitleMatch,
 }
 
-fn rank(saved: &SessionClient, window: &HyprClient) -> Option<Rank> {
+fn rank(saved: &SessionClient, window: &Window) -> Option<Rank> {
     let by = if saved.class == window.class {
         MatchedBy::Class
     } else if !window.initial_class.is_empty()
@@ -250,8 +250,8 @@ mod tests {
         }
     }
 
-    fn live(class: &str, initial: &str, ws: i32, title: &str) -> HyprClient {
-        HyprClient {
+    fn live(class: &str, initial: &str, ws: i32, title: &str) -> Window {
+        Window {
             address: format!("0x{class}{ws}"),
             class: class.to_string(),
             initial_class: initial.to_string(),
@@ -273,7 +273,7 @@ mod tests {
         }
     }
 
-    fn pick(pending: &[SessionClient], window: &HyprClient) -> Option<(usize, Basis)> {
+    fn pick(pending: &[SessionClient], window: &Window) -> Option<(usize, Basis)> {
         let refs: Vec<&SessionClient> = pending.iter().collect();
         best(&refs, window)
     }
@@ -288,7 +288,7 @@ mod tests {
                 &format!("main.rs - {folder} - Visual Studio Code"),
             )
         };
-        let cases: Vec<(&str, Vec<SessionClient>, HyprClient, Option<usize>)> = vec![
+        let cases: Vec<(&str, Vec<SessionClient>, Window, Option<usize>)> = vec![
             (
                 "three identical terminals: the one already on this workspace",
                 vec![
@@ -420,7 +420,7 @@ mod tests {
         let entries = [saved("foot", 1, ""), saved("foot", 2, "")];
         let saved_refs: Vec<&SessionClient> = entries.iter().collect();
         let windows = [live("foot", "foot", 9, ""), live("foot", "foot", 1, "")];
-        let live_refs: Vec<&HyprClient> = windows.iter().collect();
+        let live_refs: Vec<&Window> = windows.iter().collect();
         let pairs: Vec<Option<usize>> = pair_all(&saved_refs, &live_refs)
             .into_iter()
             .map(|p| p.map(|(i, _)| i))
@@ -442,7 +442,7 @@ mod tests {
             live("foot", "foot", 2, ""),
             live("mpv", "mpv", 1, ""),
         ];
-        let live_refs: Vec<&HyprClient> = windows.iter().collect();
+        let live_refs: Vec<&Window> = windows.iter().collect();
         let pairs: Vec<Option<usize>> = pair_all(&saved_refs, &live_refs)
             .into_iter()
             .map(|p| p.map(|(i, _)| i))

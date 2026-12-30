@@ -2,9 +2,9 @@
 
 use super::{fail, print_json, session_name, sessions};
 use hyprwake::choose::{self, Choice, Reason};
+use hyprwake::compositor::{current, Window};
 use hyprwake::config::Config;
 use hyprwake::hooks::{self, Event};
-use hyprwake::hyprctl::{HyprClient, HyprctlClient, RealHyprctl};
 use hyprwake::logging::{log, state_dir};
 use hyprwake::process::RealProcessInfo;
 use hyprwake::restore::{prepare, RestoreOptions, RestoreReport};
@@ -127,7 +127,7 @@ pub fn restore(args: RestoreArgs, config: &Config, dir: &Path, verbose: bool) ->
             &name,
             reason,
             is_default,
-            RealHyprctl.instance().as_deref(),
+            current().instance().as_deref(),
             dir,
         )
         .map_err(|e| match e {
@@ -182,7 +182,7 @@ pub fn restore(args: RestoreArgs, config: &Config, dir: &Path, verbose: bool) ->
         saved_topology: args.topology == Topology::Saved,
     };
     if args.json {
-        return match prepare(&session, &RealHyprctl, config, &opts) {
+        return match prepare(&session, current(), config, &opts) {
             Ok(prepared) => print_json(&prepared.plan, true),
             Err(e) => fail(e),
         };
@@ -219,7 +219,7 @@ impl Run<'_> {
 
     fn go(&self, session: &Session, opts: &RestoreOptions) -> ExitCode {
         if opts.dry_run {
-            return match prepare(session, &RealHyprctl, self.config, opts) {
+            return match prepare(session, current(), self.config, opts) {
                 Ok(prepared) => {
                     print_dry_run(&prepared.render(opts), opts);
                     ExitCode::SUCCESS
@@ -243,7 +243,7 @@ impl Run<'_> {
             }
             eprintln!("hyprwake: pre_restore hook {why}; restoring anyway, as you asked");
         }
-        let prepared = match prepare(session, &RealHyprctl, self.config, opts) {
+        let prepared = match prepare(session, current(), self.config, opts) {
             Ok(prepared) => prepared,
             Err(e) => return self.failed(e),
         };
@@ -259,7 +259,7 @@ impl Run<'_> {
                 eprintln!("hyprwake: could not keep a copy as '{PRERESTORE}': {e}");
             }
         }
-        let report = prepared.run(&RealHyprctl, self.config, opts);
+        let report = prepared.run(current(), self.config, opts);
         for line in &report.details {
             println!("{line}");
         }
@@ -373,11 +373,11 @@ pub fn undo(args: UndoArgs, config: &Config, dir: &Path, verbose: bool) -> ExitC
         Ok(within) => within,
         Err(e) => return fail(e),
     };
-    let live = match RealHyprctl.get_clients() {
+    let live = match current().windows() {
         Ok(live) => live,
         Err(e) => return fail(e),
     };
-    let closed = RealHyprctl.instance().and_then(|instance| {
+    let closed = current().instance().and_then(|instance| {
         undo::closed_since(
             &history::dir_for(dir),
             &config.general.default_session,
@@ -470,7 +470,7 @@ pub struct CloseArgs {
 }
 
 pub fn close(args: CloseArgs, config: &Config, dir: &Path) -> ExitCode {
-    let live = match RealHyprctl.get_clients() {
+    let live = match current().windows() {
         Ok(live) => live,
         Err(e) => return fail(e),
     };
@@ -485,8 +485,8 @@ pub fn close(args: CloseArgs, config: &Config, dir: &Path) -> ExitCode {
     close_context(&name, &live, patience, args.discard, config, dir)
 }
 
-fn close_all(live: &[HyprClient], patience: Duration, config: &Config, dir: &Path) -> ExitCode {
-    let windows: Vec<&HyprClient> = live
+fn close_all(live: &[Window], patience: Duration, config: &Config, dir: &Path) -> ExitCode {
+    let windows: Vec<&Window> = live
         .iter()
         .filter(|w| w.is_restorable() && !config.is_ignored(&w.class))
         .collect();
@@ -504,7 +504,7 @@ fn close_all(live: &[HyprClient], patience: Duration, config: &Config, dir: &Pat
         ending: again,
         ..Default::default()
     };
-    if let Err(e) = perform_save(name, dir, config, &RealHyprctl, &RealProcessInfo, &opts) {
+    if let Err(e) = perform_save(name, dir, config, current(), &RealProcessInfo, &opts) {
         return fail(format!("nothing closed, because saving failed: {e}"));
     }
     // Long enough for a shutdown to follow, short enough that a desktop
@@ -519,7 +519,7 @@ fn close_all(live: &[HyprClient], patience: Duration, config: &Config, dir: &Pat
 
 fn close_context(
     name: &str,
-    live: &[HyprClient],
+    live: &[Window],
     patience: Duration,
     discard: bool,
     config: &Config,
@@ -544,7 +544,7 @@ fn close_context(
     // A template describes any project, not the one it was opened for.
     if !discard && stored.project.is_none() {
         let captured =
-            hyprwake::capture::capture_session(name, &RealHyprctl, &RealProcessInfo, config);
+            hyprwake::capture::capture_session(name, current(), &RealProcessInfo, config);
         let kept = captured
             .map_err(|e| e.to_string())
             .map(|now| context::scoped(now, &stored.scope))
@@ -560,8 +560,8 @@ fn close_context(
     code
 }
 
-fn finish_close(windows: &[&HyprClient], patience: Duration) -> ExitCode {
-    let left = context::close(&RealHyprctl, windows, patience);
+fn finish_close(windows: &[&Window], patience: Duration) -> ExitCode {
+    let left = context::close(current(), windows, patience);
     println!("Closed {}.", count(windows.len() - left.len(), "window"));
     if left.is_empty() {
         return ExitCode::SUCCESS;
@@ -574,17 +574,17 @@ fn finish_close(windows: &[&HyprClient], patience: Duration) -> ExitCode {
 
 pub fn switch(args: OpenArgs, config: &Config, dir: &Path, verbose: bool) -> ExitCode {
     if !args.dry_run {
-        if let Some(current) = context::current(&state_dir()).filter(|c| *c != args.name) {
+        if let Some(open) = context::current(&state_dir()).filter(|c| *c != args.name) {
             // Looked up first: closing one context to find the other does not
             // exist would leave neither.
             if let Err(e) = load_session(&args.name, dir) {
                 return fail(e);
             }
-            let live = match RealHyprctl.get_clients() {
+            let live = match current().windows() {
                 Ok(live) => live,
                 Err(e) => return fail(e),
             };
-            let code = close_context(&current, &live, Duration::from_secs(10), false, config, dir);
+            let code = close_context(&open, &live, Duration::from_secs(10), false, config, dir);
             if code != ExitCode::SUCCESS {
                 return code;
             }

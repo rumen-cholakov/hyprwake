@@ -9,110 +9,22 @@
 //! so both feel it.
 
 mod arrange;
+mod checks;
+mod events;
+pub mod options;
 
-use crate::compositor::Action;
+use crate::compositor::{Action, Compositor, CompositorError, Events, Output, Window};
+use crate::config::Config;
+use crate::doctor::Check;
+use crate::layout::Tiling;
 use crate::lua::{lua_long_str, lua_str};
-use crate::workspace::WorkspaceRef;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-// ── Hyprland data types ────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HyprClient {
-    pub address: String,
-    pub class: String,
-    #[serde(default, rename = "initialClass")]
-    pub initial_class: String,
-    #[serde(default)]
-    pub title: String,
-    /// The title the window had when it first mapped.
-    #[serde(default, rename = "initialTitle")]
-    pub initial_title: String,
-    pub workspace: WorkspaceRef,
-    #[serde(default)]
-    pub monitor: i32,
-    pub at: [i32; 2],
-    pub size: [i32; 2],
-    #[serde(default)]
-    pub floating: bool,
-    #[serde(default)]
-    pub pinned: bool,
-    #[serde(default)]
-    pub fullscreen: u8,
-    #[serde(default, rename = "focusHistoryID")]
-    pub focus_history_id: i32,
-    #[serde(default)]
-    pub pid: i32,
-    #[serde(default = "default_true")]
-    pub mapped: bool,
-    /// Addresses of every window in this window's group, empty when it is
-    /// not grouped.
-    #[serde(default)]
-    pub grouped: Vec<String>,
-    /// Whether it is the one its group shows; so is any window in no group.
-    #[serde(default = "default_true")]
-    pub visible: bool,
-    /// Its tags. One given by a rule, as at launch, ends in `*`.
-    #[serde(default)]
-    pub tags: Vec<String>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-impl HyprClient {
-    /// A window worth saving: actually on screen, owned by a live process,
-    /// and identifiable by class. Unmapped or class-less surfaces are helper
-    /// windows (tray bridges, tooltips) that reappear on their own.
-    pub fn is_restorable(&self) -> bool {
-        self.mapped && self.pid > 0 && !self.class.is_empty()
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HyprMonitor {
-    pub id: i32,
-    pub name: String,
-    pub width: u32,
-    pub height: u32,
-    #[serde(default)]
-    pub transform: u32,
-    #[serde(default, rename = "activeWorkspace")]
-    pub active_workspace: Option<WorkspaceRef>,
-    #[serde(default)]
-    pub focused: bool,
-    /// Panel identity, for recognising the same display on a different port.
-    ///
-    /// `name` is a connector — `DP-1` is where a display is plugged in, not
-    /// which display it is. A laptop that docks somewhere else gets a
-    /// different name for the same panel, so these are captured too.
-    #[serde(default)]
-    pub make: String,
-    #[serde(default)]
-    pub model: String,
-    /// Frequently empty: built-in panels often report no serial.
-    #[serde(default)]
-    pub serial: String,
-    #[serde(default = "default_scale")]
-    pub scale: f32,
-    /// Position in the layout, in logical pixels.
-    #[serde(default)]
-    pub x: i32,
-    #[serde(default)]
-    pub y: i32,
-    /// What bars keep of it: left, top, right, bottom.
-    #[serde(default)]
-    pub reserved: [i32; 4],
-}
-
-fn default_scale() -> f32 {
-    1.0
-}
+// ── What only Hyprland has ────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HyprWorkspace {
@@ -126,75 +38,41 @@ pub struct HyprWorkspace {
     pub tiled_layout: String,
 }
 
-// ── Error type ─────────────────────────────────────────────────────────────
-
-#[derive(Debug, thiserror::Error)]
-pub enum HyprctlError {
-    #[error(
-        "no Hyprland to talk to: HYPRLAND_INSTANCE_SIGNATURE is not set (is this terminal \
-         inside a Hyprland session?)"
-    )]
-    NoInstance,
-    #[error("Hyprland is not answering on {path}: {source}")]
-    Unreachable {
-        path: String,
-        source: std::io::Error,
-    },
-    #[error("dispatch rejected: {0}")]
-    DispatchRejected(String),
-    #[error("{0}")]
-    ScriptFailed(String),
-    #[error("JSON parse error: {0}")]
-    ParseError(#[from] serde_json::Error),
-    #[error("IO error: {0}")]
-    IoError(#[from] std::io::Error),
-}
-
-// ── Trait ──────────────────────────────────────────────────────────────────
-
-pub trait HyprctlClient {
-    fn get_clients(&self) -> Result<Vec<HyprClient>, HyprctlError>;
-    fn get_monitors(&self) -> Result<Vec<HyprMonitor>, HyprctlError>;
+/// The ways to ask Hyprland something, which a test double can answer too.
+pub trait Wire {
     /// The workspaces there are, or none where that cannot be asked.
-    fn get_workspaces(&self) -> Vec<HyprWorkspace> {
+    fn workspaces(&self) -> Vec<HyprWorkspace> {
         Vec::new()
     }
-    /// Send one dispatcher call, verbatim. [`perform`](Self::perform) is the
-    /// way in; this is what a test double records.
-    fn dispatch(&self, call: &str) -> Result<(), HyprctlError>;
+    /// Send one dispatcher call, verbatim.
+    fn dispatch(&self, call: &str) -> Result<(), CompositorError>;
     /// Run a script inside the compositor, all in one go.
-    fn eval(&self, script: &str) -> Result<(), HyprctlError> {
+    fn eval(&self, script: &str) -> Result<(), CompositorError> {
         self.dispatch(script)
-    }
-    fn perform(&self, action: &Action) -> Result<(), HyprctlError> {
-        match action {
-            Action::Group { .. } | Action::Arrange { .. } => {
-                let done = self.eval(&call(action));
-                if done.is_err() {
-                    let _ = self.eval(arrange::RECOVER);
-                }
-                done
-            }
-            _ => self.dispatch(&call(action)),
-        }
-    }
-    fn get_hyprland_version(&self) -> Result<String, HyprctlError>;
-    /// Which run of the compositor this is: the same string for as long as
-    /// it lives, another after a restart.
-    fn instance(&self) -> Option<String> {
-        None
     }
     /// One configuration value, as `hyprctl -j getoption` reports it
     /// (`{"int": 5}`, `{"css": "5 5 5 5"}`, `{"str": "dwindle"}`, …), or
-    /// `None` when it cannot be read. Only layout inference asks, and it
-    /// falls back to Hyprland's defaults.
+    /// `None` when it cannot be read.
     fn get_option(&self, _name: &str) -> Option<serde_json::Value> {
         None
     }
-    /// Several values at once, in order; one round trip where the backend
-    /// can manage it.
+    /// Several values at once, in order; one round trip where that can be
+    /// managed.
     fn get_options(&self, names: &[&str]) -> Vec<Option<serde_json::Value>> {
         names.iter().map(|n| self.get_option(n)).collect()
+    }
+}
+
+fn perform(wire: &dyn Wire, action: &Action) -> Result<(), CompositorError> {
+    match action {
+        Action::Group { .. } | Action::Arrange { .. } => {
+            let done = wire.eval(&call(action));
+            if done.is_err() {
+                let _ = wire.eval(arrange::RECOVER);
+            }
+            done
+        }
+        _ => wire.dispatch(&call(action)),
     }
 }
 
@@ -309,20 +187,6 @@ pub fn call(action: &Action) -> String {
     }
 }
 
-/// An action reads as the call it becomes: in `--dry-run`, and in the `call`
-/// field of `--dry-run --json`, which scripts replay with `hyprctl dispatch`.
-impl std::fmt::Display for Action {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&call(self))
-    }
-}
-
-impl Serialize for Action {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&call(self))
-    }
-}
-
 // ── Real implementation ────────────────────────────────────────────────────
 
 /// Which running Hyprland this process belongs to.
@@ -348,8 +212,9 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_CHUNK: usize = 1023;
 
 /// Send one request and read the reply to its end.
-fn ask(path: &Path, request: &str) -> Result<Vec<u8>, HyprctlError> {
-    let unreachable = |source| HyprctlError::Unreachable {
+fn ask(path: &Path, request: &str) -> Result<Vec<u8>, CompositorError> {
+    let unreachable = |source| CompositorError::Unreachable {
+        name: "Hyprland",
         path: path.display().to_string(),
         source,
     };
@@ -378,51 +243,46 @@ fn split_batch(reply: &str, count: usize) -> Option<Vec<&str>> {
     (parts.len() == count).then_some(parts)
 }
 
-pub struct RealHyprctl;
+pub struct Hyprland;
 
-impl RealHyprctl {
-    fn request(&self, request: &str) -> Result<Vec<u8>, HyprctlError> {
+impl Hyprland {
+    fn request(&self, request: &str) -> Result<Vec<u8>, CompositorError> {
         ask(
-            &socket_path(".socket.sock").ok_or(HyprctlError::NoInstance)?,
+            &socket_path(".socket.sock").ok_or(CompositorError::NotRunning(
+                "no Hyprland to talk to: HYPRLAND_INSTANCE_SIGNATURE is not set (is this \
+                 terminal inside a Hyprland session?)",
+            ))?,
             request,
         )
     }
 
-    fn json<T: for<'de> Deserialize<'de>>(&self, what: &str) -> Result<T, HyprctlError> {
+    fn json<T: for<'de> Deserialize<'de>>(&self, what: &str) -> Result<T, CompositorError> {
         Ok(serde_json::from_slice(
             &self.request(&format!("j/{what}"))?,
         )?)
     }
 }
 
-impl HyprctlClient for RealHyprctl {
-    fn get_clients(&self) -> Result<Vec<HyprClient>, HyprctlError> {
-        self.json("clients")
-    }
-
-    fn get_monitors(&self) -> Result<Vec<HyprMonitor>, HyprctlError> {
-        self.json("monitors")
-    }
-
-    fn get_workspaces(&self) -> Vec<HyprWorkspace> {
+impl Wire for Hyprland {
+    fn workspaces(&self) -> Vec<HyprWorkspace> {
         self.json("workspaces").unwrap_or_default()
     }
 
-    fn eval(&self, script: &str) -> Result<(), HyprctlError> {
+    fn eval(&self, script: &str) -> Result<(), CompositorError> {
         let reply = self.request(&format!("/eval {script}"))?;
         let reply = String::from_utf8_lossy(&reply).trim().to_string();
         match reply.strip_prefix("error: ") {
             None if reply == "ok" => Ok(()),
-            why => Err(HyprctlError::ScriptFailed(why.unwrap_or(&reply).into())),
+            why => Err(CompositorError::Failed(why.unwrap_or(&reply).into())),
         }
     }
 
-    fn dispatch(&self, call: &str) -> Result<(), HyprctlError> {
+    fn dispatch(&self, call: &str) -> Result<(), CompositorError> {
         let reply = self.request(&format!("/dispatch {call}"))?;
         // The verdict is the payload: "ok", or an "error:"/"warning:" line.
         let payload = String::from_utf8_lossy(&reply).trim().to_string();
         if !payload.to_lowercase().starts_with("ok") {
-            return Err(HyprctlError::DispatchRejected(format!(
+            return Err(CompositorError::DispatchRejected(format!(
                 "{payload} :: {call}"
             )));
         }
@@ -447,12 +307,14 @@ impl HyprctlClient for RealHyprctl {
             None => names.iter().map(|n| self.get_option(n)).collect(),
         }
     }
+}
 
-    fn instance(&self) -> Option<String> {
-        instance()
+impl Compositor for Hyprland {
+    fn name(&self) -> &'static str {
+        "Hyprland"
     }
 
-    fn get_hyprland_version(&self) -> Result<String, HyprctlError> {
+    fn version(&self) -> Result<String, CompositorError> {
         // "Hyprland 0.56.2 built from branch ..."
         let reply = self.request("/version")?;
         Ok(String::from_utf8_lossy(&reply)
@@ -461,6 +323,51 @@ impl HyprctlClient for RealHyprctl {
             .unwrap_or("unknown")
             .to_string())
     }
+
+    fn instance(&self) -> Option<String> {
+        instance()
+    }
+
+    fn windows(&self) -> Result<Vec<Window>, CompositorError> {
+        self.json("clients")
+    }
+
+    fn outputs(&self) -> Result<Vec<Output>, CompositorError> {
+        self.json("monitors")
+    }
+
+    fn tiling(&self) -> Tiling {
+        Tiling::Inferred(options::read(self))
+    }
+
+    fn perform(&self, action: &Action) -> Result<(), CompositorError> {
+        perform(self, action)
+    }
+
+    fn spell(&self, action: &Action) -> String {
+        call(action)
+    }
+
+    fn command(&self) -> &'static str {
+        "hyprctl dispatch"
+    }
+
+    fn events(&self) -> std::io::Result<Box<dyn Events>> {
+        events::connect()
+    }
+
+    fn explain(&self, error: &CompositorError) -> Option<&'static str> {
+        // Every restore call is a Lua dispatcher. A Hyprland on a legacy
+        // hyprland.conf rejects all of them.
+        error.to_string().contains("Invalid dispatcher").then_some(
+            "this Hyprland is not running the Lua config manager, which every restore call \
+             needs: Hyprland 0.55 or later with a hyprland.lua config.",
+        )
+    }
+
+    fn checks(&self, config: &Config) -> Vec<Check> {
+        checks::all(self, config)
+    }
 }
 
 // ── Test double ────────────────────────────────────────────────────────────
@@ -468,14 +375,15 @@ impl HyprctlClient for RealHyprctl {
 #[cfg(any(test, feature = "testing"))]
 pub mod mock {
     use super::*;
+    use crate::workspace::WorkspaceRef;
     use std::cell::RefCell;
 
-    /// Records dispatches and replays scripted `get_clients` responses, one
+    /// Records dispatches and replays scripted `windows` responses, one
     /// per call, so a whole restore run can be driven without a compositor.
-    pub struct MockHyprctl {
+    pub struct MockHyprland {
         pub dispatched: RefCell<Vec<String>>,
-        pub client_frames: RefCell<Vec<Vec<HyprClient>>>,
-        pub monitors: Vec<HyprMonitor>,
+        pub client_frames: RefCell<Vec<Vec<Window>>>,
+        pub monitors: Vec<Output>,
         pub workspaces: Vec<HyprWorkspace>,
         pub reject: Option<String>,
         /// `getoption` answers by name; anything absent reads as unknown.
@@ -484,18 +392,18 @@ pub mod mock {
         pub version: String,
     }
 
-    impl Default for MockHyprctl {
+    impl Default for MockHyprland {
         fn default() -> Self {
             Self::new(vec![])
         }
     }
 
-    impl MockHyprctl {
-        pub fn new(frames: Vec<Vec<HyprClient>>) -> Self {
+    impl MockHyprland {
+        pub fn new(frames: Vec<Vec<Window>>) -> Self {
             Self {
                 dispatched: RefCell::new(Vec::new()),
                 client_frames: RefCell::new(frames),
-                monitors: vec![HyprMonitor {
+                monitors: vec![Output {
                     id: 0,
                     name: "eDP-1".to_string(),
                     width: 1920,
@@ -524,8 +432,38 @@ pub mod mock {
         }
     }
 
-    impl HyprctlClient for MockHyprctl {
-        fn get_clients(&self) -> Result<Vec<HyprClient>, HyprctlError> {
+    impl Wire for MockHyprland {
+        fn workspaces(&self) -> Vec<HyprWorkspace> {
+            self.workspaces.clone()
+        }
+
+        fn dispatch(&self, call: &str) -> Result<(), CompositorError> {
+            self.dispatched.borrow_mut().push(call.to_string());
+            match &self.reject {
+                Some(msg) => Err(CompositorError::DispatchRejected(msg.clone())),
+                None => Ok(()),
+            }
+        }
+
+        fn get_option(&self, name: &str) -> Option<serde_json::Value> {
+            self.options.get(name).cloned()
+        }
+    }
+
+    impl Compositor for MockHyprland {
+        fn name(&self) -> &'static str {
+            "Hyprland"
+        }
+
+        fn version(&self) -> Result<String, CompositorError> {
+            Ok(self.version.clone())
+        }
+
+        fn instance(&self) -> Option<String> {
+            self.instance.clone()
+        }
+
+        fn windows(&self) -> Result<Vec<Window>, CompositorError> {
             let mut frames = self.client_frames.borrow_mut();
             if frames.is_empty() {
                 return Ok(vec![]);
@@ -538,43 +476,44 @@ pub mod mock {
             }
         }
 
-        fn get_monitors(&self) -> Result<Vec<HyprMonitor>, HyprctlError> {
+        fn outputs(&self) -> Result<Vec<Output>, CompositorError> {
             Ok(self.monitors.clone())
         }
 
-        fn get_workspaces(&self) -> Vec<HyprWorkspace> {
-            self.workspaces.clone()
+        fn tiling(&self) -> Tiling {
+            Tiling::Inferred(options::read(self))
         }
 
-        fn dispatch(&self, call: &str) -> Result<(), HyprctlError> {
-            self.dispatched.borrow_mut().push(call.to_string());
-            match &self.reject {
-                Some(msg) => Err(HyprctlError::DispatchRejected(msg.clone())),
-                None => Ok(()),
-            }
+        fn perform(&self, action: &Action) -> Result<(), CompositorError> {
+            perform(self, action)
         }
 
-        fn get_hyprland_version(&self) -> Result<String, HyprctlError> {
-            Ok(self.version.clone())
+        fn spell(&self, action: &Action) -> String {
+            call(action)
         }
 
-        fn get_option(&self, name: &str) -> Option<serde_json::Value> {
-            self.options.get(name).cloned()
+        fn command(&self) -> &'static str {
+            Hyprland.command()
         }
 
-        fn instance(&self) -> Option<String> {
-            self.instance.clone()
+        fn explain(&self, error: &CompositorError) -> Option<&'static str> {
+            Hyprland.explain(error)
+        }
+
+        fn checks(&self, config: &Config) -> Vec<Check> {
+            checks::all(self, config)
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::mock::MockHyprctl;
+    use super::mock::MockHyprland;
     use super::*;
+    use crate::workspace::WorkspaceRef;
 
-    fn client(class: &str, ws: i32) -> HyprClient {
-        HyprClient {
+    fn client(class: &str, ws: i32) -> Window {
+        Window {
             address: format!("0x{class}{ws}"),
             class: class.to_string(),
             initial_class: class.to_string(),
@@ -598,7 +537,7 @@ mod tests {
 
     #[test]
     fn mock_records_dispatch_calls_verbatim() {
-        let mock = MockHyprctl::default();
+        let mock = MockHyprland::default();
         mock.dispatch("hl.dsp.exec_cmd([[foot]], { workspace = '2 silent' })")
             .unwrap();
         assert_eq!(
@@ -609,10 +548,10 @@ mod tests {
 
     #[test]
     fn mock_replays_frames_then_repeats_the_last() {
-        let mock = MockHyprctl::new(vec![vec![], vec![client("foot", 1)]]);
-        assert_eq!(mock.get_clients().unwrap().len(), 0);
-        assert_eq!(mock.get_clients().unwrap().len(), 1);
-        assert_eq!(mock.get_clients().unwrap().len(), 1);
+        let mock = MockHyprland::new(vec![vec![], vec![client("foot", 1)]]);
+        assert_eq!(mock.windows().unwrap().len(), 0);
+        assert_eq!(mock.windows().unwrap().len(), 1);
+        assert_eq!(mock.windows().unwrap().len(), 1);
     }
 
     #[test]
@@ -709,7 +648,7 @@ mod tests {
         // Older hyprctl builds omit pinned/initialClass; defaults must hold.
         let json = r#"{"address":"0x1","class":"foot","workspace":{"id":1,"name":"1"},
                        "at":[0,0],"size":[100,100],"pid":42}"#;
-        let c: HyprClient = serde_json::from_str(json).unwrap();
+        let c: Window = serde_json::from_str(json).unwrap();
         assert!(!c.pinned);
         assert!(c.mapped);
         assert_eq!(c.class, "foot");

@@ -1,9 +1,9 @@
 //! A privacy-preserving comparison between a saved session and live windows.
 
 use crate::compositor::alike;
+use crate::compositor::Window;
 use crate::config::Config;
-use crate::hyprctl::HyprClient;
-use crate::layout::{self, LayoutOptions};
+use crate::layout::{self, Tiling};
 use crate::matching;
 use crate::session::{Session, SessionClient};
 use std::collections::{BTreeMap, HashMap};
@@ -42,12 +42,12 @@ pub struct WindowMove {
 }
 
 /// A session standing in for the desktop, to compare two of them.
-pub fn as_desktop(session: &Session) -> Vec<HyprClient> {
+pub fn as_desktop(session: &Session) -> Vec<Window> {
     session
         .clients
         .iter()
         .enumerate()
-        .map(|(i, c)| HyprClient {
+        .map(|(i, c)| Window {
             address: address(session, i),
             class: c.class.clone(),
             initial_class: c.initial_class.clone(),
@@ -100,11 +100,11 @@ fn address(session: &Session, client: usize) -> String {
 /// how its windows are tiled now.
 pub fn compare(
     saved: &Session,
-    live: &[HyprClient],
+    live: &[Window],
     config: &Config,
-    layout: Option<&LayoutOptions>,
+    layout: Option<&Tiling>,
 ) -> SessionDiff {
-    let live: Vec<&HyprClient> = live
+    let live: Vec<&Window> = live
         .iter()
         .filter(|c| c.is_restorable() && !config.is_ignored(&c.class))
         .collect();
@@ -112,7 +112,7 @@ pub fn compare(
     let pairs = matching::pair_all(&entries, &live);
 
     let mut used = vec![false; entries.len()];
-    let mut now: HashMap<usize, &HyprClient> = HashMap::new();
+    let mut now: HashMap<usize, &Window> = HashMap::new();
     let mut unexpected: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut moved: BTreeMap<(String, String, String), usize> = BTreeMap::new();
     for (window, pair) in live.iter().zip(pairs) {
@@ -149,7 +149,7 @@ pub fn compare(
         missing: counts(missing),
         unexpected: counts(unexpected),
         layout: layout
-            .map(|opts| layout_drift(saved, &now, opts))
+            .map(|tiling| layout_drift(saved, &now, tiling))
             .unwrap_or_default(),
         moved: moved
             .into_iter()
@@ -170,15 +170,15 @@ pub fn compare(
 /// windows says nothing.
 fn layout_drift(
     saved: &Session,
-    now: &HashMap<usize, &HyprClient>,
-    opts: &LayoutOptions,
+    now: &HashMap<usize, &Window>,
+    tiling: &Tiling,
 ) -> Vec<LayoutDrift> {
     let mut out = Vec::new();
     for ws in &saved.workspaces {
         let Some(wanted) = layout::saved(ws) else {
             continue;
         };
-        let here: Vec<(usize, &HyprClient)> = (0..saved.clients.len())
+        let here: Vec<(usize, &Window)> = (0..saved.clients.len())
             .filter_map(|i| Some((i, *now.get(&i)?)))
             .filter(|(_, w)| w.workspace.same(&ws.workspace) && !w.floating)
             .collect();
@@ -186,17 +186,16 @@ fn layout_drift(
         if !tiles.iter().all(|t| here.iter().any(|(i, _)| i == *t)) {
             continue;
         }
-        let mut opts = opts.on(&ws.workspace);
-        // Only the monitor would say how wide a column is, and that a
-        // window behind a fullscreen one is where it was.
-        if !opts.suits(ws.layout_kind.as_deref().unwrap_or_default())
-            || !ws.columns.is_empty()
-            || here.iter().any(|(_, w)| w.fullscreen > 0)
-        {
+        // Where it is worked out, only the monitor would say how wide a
+        // column is, and that a window behind a fullscreen one is where it
+        // was.
+        let inferred = matches!(tiling, Tiling::Inferred(_));
+        let hidden = !ws.columns.is_empty() || here.iter().any(|(_, w)| w.fullscreen > 0);
+        let kind = ws.layout_kind.as_deref().unwrap_or_default();
+        if tiling.suits(&ws.workspace, kind).is_err() || inferred && hidden {
             continue;
         }
-        opts.elsewhere.clear();
-        let reading = layout::read(&ws.workspace, &here, None, &opts);
+        let reading = tiling.read(&ws.workspace, &here, None);
         let what = match reading.and_then(|r| r.arrangement()) {
             None => "its windows no longer tile it",
             Some(current) if alike(&wanted, &current, 0.05) => continue,
@@ -233,7 +232,7 @@ impl SessionDiff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hyprctl::HyprClient;
+    use crate::compositor::Window;
     use crate::session::{LaunchInfo, SessionClient};
     use crate::workspace::WorkspaceRef;
     use chrono::Utc;
@@ -265,8 +264,8 @@ mod tests {
         }
     }
 
-    fn live_client(class: &str, workspace: i32) -> HyprClient {
-        HyprClient {
+    fn live_client(class: &str, workspace: i32) -> Window {
+        Window {
             address: class.to_string(),
             class: class.to_string(),
             initial_class: class.to_string(),
@@ -404,7 +403,7 @@ mod tests {
             layout_kind: Some("dwindle".into()),
             layout_confidence: Some(1.0),
         }];
-        let opts = LayoutOptions::default();
+        let opts = Tiling::default();
         let tiled = |c: &str, at: [i32; 2], size: [i32; 2]| {
             let mut w = live_client(c, 1);
             (w.at, w.size) = (at, size);

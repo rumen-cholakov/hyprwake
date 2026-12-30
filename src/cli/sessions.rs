@@ -1,8 +1,8 @@
 //! `list`, `diff`, `delete`, `history`, `edit`, `pick`: stored sessions.
 
 use super::{fail, print_json, session_name};
+use hyprwake::compositor::current;
 use hyprwake::config::Config;
-use hyprwake::hyprctl::{HyprctlClient, RealHyprctl};
 use hyprwake::session::{
     check_name, delete_session, is_kept_automatically, list_sessions, load_session, parse_session,
     session_path, Session,
@@ -111,13 +111,13 @@ pub fn diff(
             ),
             Err(e) => return fail(e),
         },
-        None => match RealHyprctl.get_clients() {
+        None => match current().windows() {
             Ok(clients) => (clients, "the current desktop".to_string()),
             Err(e) => return fail(format!("could not read the current desktop: {e}")),
         },
     };
     let layout = (with.is_none() && config.restore.layout != hyprwake::config::LayoutMode::Off)
-        .then(|| hyprwake::layout::LayoutOptions::read(&RealHyprctl));
+        .then(|| current().tiling());
     let result = diff::compare(&saved, &live, config, layout.as_ref());
     if at.is_some() || with.is_some() {
         println!(
@@ -200,7 +200,7 @@ pub fn verify(name: Option<String>, json: bool, config: &Config, dir: &Path) -> 
         Ok(session) => session,
         Err(e) => return fail(e),
     };
-    let (live, monitors) = match (RealHyprctl.get_clients(), RealHyprctl.get_monitors()) {
+    let (live, monitors) = match (current().windows(), current().outputs()) {
         (Ok(live), Ok(monitors)) => (live, monitors),
         (Err(e), _) | (_, Err(e)) => return fail(e),
     };

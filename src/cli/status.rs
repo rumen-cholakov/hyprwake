@@ -1,7 +1,7 @@
 //! `status`, `doctor`, `support-bundle`: how things stand.
 
+use hyprwake::compositor::current;
 use hyprwake::config::Config;
-use hyprwake::hyprctl::{HyprctlClient, RealHyprctl};
 use hyprwake::process::RealProcessInfo;
 use hyprwake::session::{load_session, SessionError, PREVIOUS, SCHEMA_VERSION};
 use hyprwake::text::{ago, count, local};
@@ -75,7 +75,7 @@ fn gather(config: &Config, dir: &Path) -> Status {
         saved_at: session.as_ref().map(|s| s.created_at),
         current: session
             .as_ref()
-            .is_some_and(|s| s.instance.is_some() && s.instance == RealHyprctl.instance()),
+            .is_some_and(|s| s.instance.is_some() && s.instance == current().instance()),
         schema: session
             .as_ref()
             .map(|s| s.loaded_from.unwrap_or(s.schema_version)),
@@ -114,7 +114,7 @@ pub fn status(config: &Config, dir: &Path, json: bool, waybar: bool) -> ExitCode
                 ago(at),
                 local(at)
             );
-            if !s.current && RealHyprctl.instance().is_some() {
+            if !s.current && current().instance().is_some() {
                 println!("  From an earlier login: nothing has been saved in this one yet");
             }
         }
@@ -179,7 +179,7 @@ fn waybar_module(s: &Status) -> serde_json::Value {
 
 pub fn bundle(output: Option<std::path::PathBuf>, config: &Config, dir: &Path) -> ExitCode {
     let path = output.unwrap_or_else(support::default_path);
-    let checks = doctor::run(&RealHyprctl, &RealProcessInfo, config, dir);
+    let checks = doctor::run(current(), &RealProcessInfo, config, dir);
     match support::write_bundle(&path, &checks) {
         Ok(()) => {
             println!("Wrote sanitized support bundle to {}", path.display());
@@ -200,7 +200,7 @@ pub fn bundle(output: Option<std::path::PathBuf>, config: &Config, dir: &Path) -
 }
 
 pub fn doctor(config: &Config, dir: &Path, json: bool) -> ExitCode {
-    let checks = doctor::run(&RealHyprctl, &RealProcessInfo, config, dir);
+    let checks = doctor::run(current(), &RealProcessInfo, config, dir);
     let of = |status| checks.iter().filter(|c| c.status == status).count();
     let (failed, warned) = (of(doctor::Status::Fail), of(doctor::Status::Warn));
     if json {

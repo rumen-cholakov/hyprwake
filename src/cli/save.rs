@@ -2,9 +2,9 @@
 
 use super::{fail, session_name};
 use hyprwake::capture::capture_session;
+use hyprwake::compositor::current;
 use hyprwake::config::Config;
 use hyprwake::hooks::{self, Event};
-use hyprwake::hyprctl::RealHyprctl;
 use hyprwake::logging::log;
 use hyprwake::process::RealProcessInfo;
 use hyprwake::save::{write_guarded, SaveOptions, SaveOutcome};
@@ -49,7 +49,7 @@ pub fn save(args: SaveArgs, config: &Config, dir: &Path, verbose: bool) -> ExitC
         eprintln!("hyprwake: pre_save hook {why}; saving anyway, as you asked");
     }
 
-    let mut session = match capture_session(&name, &RealHyprctl, &RealProcessInfo, config) {
+    let mut session = match capture_session(&name, current(), &RealProcessInfo, config) {
         Ok(session) => session,
         // The compositor may be gone before the unit that saves last is
         // stopped. What the watcher saved stands.

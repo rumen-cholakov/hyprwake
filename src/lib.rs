@@ -14,7 +14,7 @@ pub mod helper;
 pub mod history;
 pub mod hooks;
 pub mod hotplug;
-pub mod hyprctl;
+pub mod hyprland;
 pub mod layout;
 pub mod logging;
 pub mod lua;

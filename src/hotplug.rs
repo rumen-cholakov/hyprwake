@@ -5,9 +5,9 @@
 //! has the last desktop these same monitors were part of.
 
 use crate::compositor::Action;
+use crate::compositor::{Compositor, Output};
 use crate::config::{Config, MonitorProfile};
 use crate::history;
-use crate::hyprctl::{HyprMonitor, HyprctlClient};
 use crate::logging::log;
 use crate::restore::{prepare, workspace_monitors, RestoreOptions};
 use crate::session::{load_session, Monitor, Session};
@@ -33,7 +33,7 @@ fn saved_set(monitors: &[Monitor]) -> Vec<String> {
     set
 }
 
-fn live_set(monitors: &[HyprMonitor]) -> Vec<String> {
+fn live_set(monitors: &[Output]) -> Vec<String> {
     let mut set: Vec<String> = monitors
         .iter()
         .map(|m| identity(&m.name, &m.make, &m.model, &m.serial))
@@ -43,8 +43,8 @@ fn live_set(monitors: &[HyprMonitor]) -> Vec<String> {
 }
 
 /// Whether a profile's monitors are exactly the ones attached.
-fn applies(profile: &MonitorProfile, live: &[HyprMonitor]) -> bool {
-    let is = |wanted: &String, m: &HyprMonitor| {
+fn applies(profile: &MonitorProfile, live: &[Output]) -> bool {
+    let is = |wanted: &String, m: &Output| {
         m.name == *wanted || identity(&m.name, &m.make, &m.model, &m.serial).contains(wanted)
     };
     profile.monitors.len() == live.len()
@@ -58,8 +58,8 @@ fn applies(profile: &MonitorProfile, live: &[HyprMonitor]) -> bool {
 }
 
 /// Put the desktop back the way it was with the monitors attached now.
-pub fn rearrange(hyprctl: &dyn HyprctlClient, name: &str, sessions_dir: &Path, config: &Config) {
-    let monitors = match hyprctl.get_monitors() {
+pub fn rearrange(desktop: &dyn Compositor, name: &str, sessions_dir: &Path, config: &Config) {
+    let monitors = match desktop.outputs() {
         Ok(monitors) if !monitors.is_empty() => monitors,
         Ok(_) => return,
         Err(e) => return log(format!("hotplug: {e}")),
@@ -70,7 +70,7 @@ pub fn rearrange(hyprctl: &dyn HyprctlClient, name: &str, sessions_dir: &Path, c
         .iter()
         .find(|p| applies(p, &monitors));
     if let Some(profile) = profile {
-        return follow_profile(hyprctl, profile, sessions_dir, config);
+        return follow_profile(desktop, profile, sessions_dir, config);
     }
     let set = live_set(&monitors);
     let seen = history::newest(
@@ -80,7 +80,7 @@ pub fn rearrange(hyprctl: &dyn HyprctlClient, name: &str, sessions_dir: &Path, c
     );
     match seen {
         Some(session) => {
-            let moved = put_back(hyprctl, &session, &monitors);
+            let moved = put_back(desktop, &session, &monitors);
             log(format!(
                 "hotplug: {} attached; {moved} workspaces moved back to how they were {}",
                 set.join(" + "),
@@ -95,7 +95,7 @@ pub fn rearrange(hyprctl: &dyn HyprctlClient, name: &str, sessions_dir: &Path, c
 }
 
 fn follow_profile(
-    hyprctl: &dyn HyprctlClient,
+    desktop: &dyn Compositor,
     profile: &MonitorProfile,
     sessions_dir: &Path,
     config: &Config,
@@ -106,8 +106,8 @@ fn follow_profile(
     };
     let done = load_session(&profile.session, sessions_dir)
         .map_err(|e| e.to_string())
-        .and_then(|s| prepare(&s, hyprctl, config, &opts).map_err(|e| e.to_string()))
-        .map(|prepared| prepared.run(hyprctl, config, &opts));
+        .and_then(|s| prepare(&s, desktop, config, &opts).map_err(|e| e.to_string()))
+        .map(|prepared| prepared.run(desktop, config, &opts));
     match done {
         Ok(report) => log(format!(
             "hotplug: arranged by '{}': {} moved, {} already there",
@@ -119,9 +119,9 @@ fn follow_profile(
 
 /// Send each workspace that has windows to the monitor it was on in
 /// `session`. Returns how many had to move.
-fn put_back(hyprctl: &dyn HyprctlClient, session: &Session, live: &[HyprMonitor]) -> usize {
-    let on: BTreeMap<String, i32> = hyprctl
-        .get_clients()
+fn put_back(desktop: &dyn Compositor, session: &Session, live: &[Output]) -> usize {
+    let on: BTreeMap<String, i32> = desktop
+        .windows()
         .unwrap_or_default()
         .into_iter()
         .filter(|c| c.is_restorable() && !c.workspace.is_special())
@@ -137,7 +137,7 @@ fn put_back(hyprctl: &dyn HyprctlClient, session: &Session, live: &[HyprMonitor]
         if target.id == *current {
             continue;
         }
-        match hyprctl.perform(&Action::WorkspaceToMonitor {
+        match desktop.perform(&Action::WorkspaceToMonitor {
             workspace: workspace.clone(),
             monitor: target.name.clone(),
         }) {
@@ -151,7 +151,7 @@ fn put_back(hyprctl: &dyn HyprctlClient, session: &Session, live: &[HyprMonitor]
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hyprctl::mock::MockHyprctl;
+    use crate::hyprland::mock::MockHyprland;
     use crate::session::testing::session_with;
     use crate::topology::tests::{monitors, saved};
     use crate::workspace::WorkspaceRef;
@@ -166,12 +166,12 @@ mod tests {
         s
     }
 
-    fn desktop(live: Vec<HyprMonitor>, on: i32) -> MockHyprctl {
+    fn desktop(live: Vec<Output>, on: i32) -> MockHyprland {
         let mut windows = crate::diff::as_desktop(&docked());
         for w in &mut windows {
             w.monitor = on;
         }
-        let mut hypr = MockHyprctl::new(vec![windows]);
+        let mut hypr = MockHyprland::new(vec![windows]);
         hypr.monitors = live;
         hypr
     }

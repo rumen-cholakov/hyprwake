@@ -1,6 +1,6 @@
 //! How closely a desktop matches a session, as a number.
 
-use crate::hyprctl::{HyprClient, HyprMonitor};
+use crate::compositor::{Output, Window};
 use crate::matching;
 use crate::session::{Session, SessionClient};
 use serde::Serialize;
@@ -24,11 +24,11 @@ pub struct Fidelity {
     pub differences: Vec<String>,
 }
 
-pub fn compare(session: &Session, live: &[HyprClient], monitors: &[HyprMonitor]) -> Fidelity {
+pub fn compare(session: &Session, live: &[Window], monitors: &[Output]) -> Fidelity {
     let live = crate::context::within_scope(session, live);
-    let live: Vec<&HyprClient> = live.into_iter().filter(|w| w.is_restorable()).collect();
+    let live: Vec<&Window> = live.into_iter().filter(|w| w.is_restorable()).collect();
     let saved: Vec<&SessionClient> = session.clients.iter().collect();
-    let mut found: Vec<Option<&HyprClient>> = vec![None; saved.len()];
+    let mut found: Vec<Option<&Window>> = vec![None; saved.len()];
     for (pair, window) in matching::pair_all(&saved, &live).into_iter().zip(&live) {
         if let Some((i, _)) = pair {
             found[i] = Some(window);

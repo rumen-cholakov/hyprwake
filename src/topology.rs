@@ -9,8 +9,8 @@
 //! because nothing multi-monitor is allowed to change behaviour until the
 //! release gate has exercised it.
 
+use crate::compositor::Output;
 use crate::config::{MissingMonitor, MonitorConfig};
-use crate::hyprctl::HyprMonitor;
 use crate::session::Monitor;
 use serde::Serialize;
 
@@ -51,18 +51,15 @@ pub enum Instead {
 #[derive(Debug, Clone, Copy)]
 pub enum Placement<'a> {
     /// The same display is attached.
-    Found {
-        live: &'a HyprMonitor,
-        how: MonitorMatch,
-    },
+    Found { live: &'a Output, how: MonitorMatch },
     /// It is not; another was chosen.
-    Instead { live: &'a HyprMonitor, why: Instead },
+    Instead { live: &'a Output, why: Instead },
     /// It is not, and its workspaces are left where Hyprland puts them.
     Missing,
 }
 
 impl<'a> Placement<'a> {
-    pub fn live(&self) -> Option<&'a HyprMonitor> {
+    pub fn live(&self) -> Option<&'a Output> {
         match self {
             Placement::Found { live, .. } | Placement::Instead { live, .. } => Some(live),
             Placement::Missing => None,
@@ -109,7 +106,7 @@ impl<'a> Placement<'a> {
 pub fn place<'a>(
     saved: &str,
     record: Option<&Monitor>,
-    live: &'a [HyprMonitor],
+    live: &'a [Output],
     config: &MonitorConfig,
     by_identity: bool,
 ) -> Placement<'a> {
@@ -167,8 +164,8 @@ pub fn place<'a>(
 pub fn identify<'a>(
     saved: &str,
     record: Option<&Monitor>,
-    live: &'a [HyprMonitor],
-) -> Option<(&'a HyprMonitor, MonitorMatch)> {
+    live: &'a [Output],
+) -> Option<(&'a Output, MonitorMatch)> {
     if let Some(r) = record {
         if !r.serial.is_empty() {
             if let Some(l) = live.iter().find(|l| l.serial == r.serial) {
@@ -176,7 +173,7 @@ pub fn identify<'a>(
             }
         }
         if !r.make.is_empty() && !r.model.is_empty() {
-            let same: Vec<&HyprMonitor> = live
+            let same: Vec<&Output> = live
                 .iter()
                 .filter(|l| l.make == r.make && l.model == r.model)
                 .collect();
@@ -196,7 +193,7 @@ pub fn identify<'a>(
     }
 
     let r = record?;
-    let same: Vec<&HyprMonitor> = live
+    let same: Vec<&Output> = live
         .iter()
         .filter(|l| l.width == r.width && l.height == r.height)
         .collect();
@@ -204,7 +201,7 @@ pub fn identify<'a>(
 }
 
 /// Saved monitors that `--topology saved` would need and cannot find.
-pub fn absent(session_monitors: &[Monitor], live: &[HyprMonitor]) -> Vec<String> {
+pub fn absent(session_monitors: &[Monitor], live: &[Output]) -> Vec<String> {
     session_monitors
         .iter()
         .filter(|m| identify(&m.name, Some(m), live).is_none())
@@ -212,16 +209,16 @@ pub fn absent(session_monitors: &[Monitor], live: &[HyprMonitor]) -> Vec<String>
         .collect()
 }
 
-fn focused(live: &[HyprMonitor]) -> Option<&HyprMonitor> {
+fn focused(live: &[Output]) -> Option<&Output> {
     live.iter().find(|l| l.focused).or_else(|| live.first())
 }
 
 /// Nearest in aspect ratio, then in area, then by name for stability.
-fn nearest<'a>(saved: &Monitor, live: &'a [HyprMonitor]) -> Option<&'a HyprMonitor> {
+fn nearest<'a>(saved: &Monitor, live: &'a [Output]) -> Option<&'a Output> {
     let (sw, sh) = logical(saved.width, saved.height, saved.scale, saved.transform);
     let aspect = sw / sh;
     live.iter().min_by(|a, b| {
-        let key = |m: &HyprMonitor| {
+        let key = |m: &Output| {
             let (w, h) = logical(m.width, m.height, m.scale, m.transform);
             ((w / h - aspect).abs(), (w * h - sw * sh).abs())
         };
@@ -249,7 +246,7 @@ fn logical(width: u32, height: u32, scale: f32, transform: u32) -> (f64, f64) {
 /// top-right corner. Size scales by the *smaller* of the two ratios, so a
 /// window keeps its aspect ratio: scaling each axis on its own squashes a
 /// landscape window into a strip on a portrait monitor.
-pub fn fit(at: [i32; 2], size: [i32; 2], from: &Monitor, to: &HyprMonitor) -> ([i32; 2], [i32; 2]) {
+pub fn fit(at: [i32; 2], size: [i32; 2], from: &Monitor, to: &Output) -> ([i32; 2], [i32; 2]) {
     let (fw, fh) = logical(from.width, from.height, from.scale, from.transform);
     let (tw, th) = logical(to.width, to.height, to.scale, to.transform);
     let (sx, sy) = (tw / fw, th / fh);
@@ -270,7 +267,7 @@ pub(crate) mod tests {
     // The laptop fixture is `hyprctl monitors -j` recorded on the development
     // machine. The docked ones add a synthetic external display to that exact
     // record: there is no second display there to record.
-    pub(crate) fn monitors(fixture: &str) -> Vec<HyprMonitor> {
+    pub(crate) fn monitors(fixture: &str) -> Vec<Output> {
         let text = match fixture {
             "laptop" => include_str!("../tests/fixtures/monitors-laptop.json"),
             "docked" => include_str!("../tests/fixtures/monitors-docked.json"),
@@ -282,7 +279,7 @@ pub(crate) mod tests {
     }
 
     /// What a snapshot records about a monitor, as capture writes it.
-    pub(crate) fn saved(m: &HyprMonitor) -> Monitor {
+    pub(crate) fn saved(m: &Output) -> Monitor {
         Monitor {
             name: m.name.clone(),
             width: m.width,

@@ -1,12 +1,115 @@
 //! What hyprwake asks of a compositor, in terms no one compositor owns.
 //!
-//! The planner and the executor decide in these terms; how an [`Action`] is
-//! spelled for Hyprland is `hyprctl.rs`'s business alone. That is what lets a
-//! second backend be added without touching either (docs/ROADMAP.md, "Keep
-//! the core compositor-neutral").
+//! The planner and the executor decide in these terms. How an [`Action`] is
+//! spelled, how windows are asked for and what the events look like is the
+//! business of one module per compositor, each a [`Compositor`]
+//! (docs/ROADMAP.md, "Keep the core compositor-neutral").
 
+use crate::config::Config;
+use crate::doctor::Check;
+use crate::layout::Tiling;
 use crate::session::Axis;
-use serde::Serialize;
+use crate::workspace::WorkspaceRef;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+// ── What there is ──────────────────────────────────────────────────────────
+
+/// A window. The field names are those of Hyprland's JSON, which the other
+/// backends translate into.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Window {
+    pub address: String,
+    pub class: String,
+    #[serde(default, rename = "initialClass")]
+    pub initial_class: String,
+    #[serde(default)]
+    pub title: String,
+    /// The title the window had when it first mapped.
+    #[serde(default, rename = "initialTitle")]
+    pub initial_title: String,
+    pub workspace: WorkspaceRef,
+    #[serde(default)]
+    pub monitor: i32,
+    pub at: [i32; 2],
+    pub size: [i32; 2],
+    #[serde(default)]
+    pub floating: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub fullscreen: u8,
+    #[serde(default, rename = "focusHistoryID")]
+    pub focus_history_id: i32,
+    #[serde(default)]
+    pub pid: i32,
+    #[serde(default = "default_true")]
+    pub mapped: bool,
+    /// Addresses of every window in this window's group, empty when it is
+    /// not grouped.
+    #[serde(default)]
+    pub grouped: Vec<String>,
+    /// Whether it is the one its group shows; so is any window in no group.
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    /// Its tags. One given by a rule, as at launch, ends in `*`.
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Window {
+    /// A window worth saving: actually on screen, owned by a live process,
+    /// and identifiable by class. Unmapped or class-less surfaces are helper
+    /// windows (tray bridges, tooltips) that reappear on their own.
+    pub fn is_restorable(&self) -> bool {
+        self.mapped && self.pid > 0 && !self.class.is_empty()
+    }
+}
+
+/// A monitor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Output {
+    pub id: i32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub transform: u32,
+    #[serde(default, rename = "activeWorkspace")]
+    pub active_workspace: Option<WorkspaceRef>,
+    #[serde(default)]
+    pub focused: bool,
+    /// Panel identity, for recognising the same display on a different port.
+    ///
+    /// `name` is a connector — `DP-1` is where a display is plugged in, not
+    /// which display it is. A laptop that docks somewhere else gets a
+    /// different name for the same panel, so these are captured too.
+    #[serde(default)]
+    pub make: String,
+    #[serde(default)]
+    pub model: String,
+    /// Frequently empty: built-in panels often report no serial.
+    #[serde(default)]
+    pub serial: String,
+    #[serde(default = "default_scale")]
+    pub scale: f32,
+    /// Position in the layout, in logical pixels.
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
+    /// What bars keep of it: left, top, right, bottom.
+    #[serde(default)]
+    pub reserved: [i32; 4],
+}
+
+fn default_scale() -> f32 {
+    1.0
+}
 
 /// A position and size, in layout pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -21,6 +124,103 @@ pub enum Direction {
     Right,
     Up,
     Down,
+}
+
+// ── The backends ───────────────────────────────────────────────────────────
+
+#[derive(Debug, thiserror::Error)]
+pub enum CompositorError {
+    #[error("{0}")]
+    NotRunning(&'static str),
+    #[error("{name} is not answering on {path}: {source}")]
+    Unreachable {
+        name: &'static str,
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("dispatch rejected: {0}")]
+    DispatchRejected(String),
+    #[error("{0}")]
+    Failed(String),
+    #[error("JSON parse error: {0}")]
+    ParseError(#[from] serde_json::Error),
+    #[error("IO error: {0}")]
+    IoError(#[from] std::io::Error),
+}
+
+type Asked<T> = Result<T, CompositorError>;
+
+pub trait Compositor {
+    /// Its name, as people write it.
+    fn name(&self) -> &'static str;
+    fn version(&self) -> Asked<String>;
+    /// Which run of the compositor this is: the same string for as long as
+    /// it lives, another after a restart.
+    fn instance(&self) -> Option<String> {
+        None
+    }
+    fn windows(&self) -> Asked<Vec<Window>>;
+    fn outputs(&self) -> Asked<Vec<Output>>;
+    /// How its workspaces are tiled, or what is needed to work that out.
+    fn tiling(&self) -> Tiling {
+        Tiling::default()
+    }
+    fn perform(&self, action: &Action) -> Asked<()>;
+    /// An action as the compositor's own command line takes it, for
+    /// `--dry-run`.
+    fn spell(&self, action: &Action) -> String;
+    /// What goes before that on a command line.
+    fn command(&self) -> &'static str;
+    /// Follow what happens from now on.
+    fn events(&self) -> std::io::Result<Box<dyn Events>> {
+        Err(std::io::Error::other(format!(
+            "{} has no event stream",
+            self.name()
+        )))
+    }
+    /// What there is to say about an error that is not one window's fault.
+    fn explain(&self, _error: &CompositorError) -> Option<&'static str> {
+        None
+    }
+    /// What `doctor` should know about this compositor and its settings.
+    fn checks(&self, _config: &Config) -> Vec<Check> {
+        vec![]
+    }
+}
+
+/// What the watcher needs to know about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Happening {
+    /// Something that changes what a restore rebuilds.
+    Layout,
+    /// A monitor came or went.
+    Outputs,
+    /// The compositor is about to end, and windows will go one by one.
+    Ending,
+    /// Anything else, or nothing in the time given.
+    Nothing,
+    /// The compositor is gone.
+    Gone,
+}
+
+pub trait Events {
+    /// Wait for the next event, for so long at most.
+    fn next(&mut self, wait: Option<Duration>) -> std::io::Result<Happening>;
+}
+
+/// Whether an error is only that nothing came in time.
+pub fn timed_out(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// The compositor this process runs under. Hyprland where there is none, so
+/// that what is missing has a name.
+pub fn current() -> &'static (dyn Compositor + Sync) {
+    static HYPRLAND: crate::hyprland::Hyprland = crate::hyprland::Hyprland;
+    &HYPRLAND
 }
 
 // ── Arrangements ───────────────────────────────────────────────────────────
@@ -284,4 +484,18 @@ pub enum Action {
         /// (and back) while it does.
         carefully: bool,
     },
+}
+
+/// An action reads as the call it becomes on this desktop. That is also the
+/// `call` field of `--dry-run --json`.
+impl std::fmt::Display for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&current().spell(self))
+    }
+}
+
+impl Serialize for Action {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
 }

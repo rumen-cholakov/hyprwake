@@ -1,8 +1,8 @@
 //! The save operation, with the guard that makes unattended saving safe.
 
 use crate::capture::{capture_session, CaptureError};
+use crate::compositor::Compositor;
 use crate::config::Config;
-use crate::hyprctl::HyprctlClient;
 use crate::logging::log;
 use crate::process::ProcessInfoProvider;
 use crate::session::{
@@ -62,11 +62,11 @@ pub fn perform_save(
     name: &str,
     sessions_dir: &Path,
     config: &Config,
-    hyprctl: &dyn HyprctlClient,
+    desktop: &dyn Compositor,
     process: &dyn ProcessInfoProvider,
     opts: &SaveOptions,
 ) -> Result<SaveOutcome, SaveError> {
-    let session = capture_session(name, hyprctl, process, config)?;
+    let session = capture_session(name, desktop, process, config)?;
     let previous = load_session(name, sessions_dir).ok();
     write_guarded(session, previous, sessions_dir, config, opts)
 }
@@ -183,11 +183,11 @@ mod tests {
 
     #[test]
     fn a_recheck_writes_only_when_the_desktop_changed() {
-        use crate::hyprctl::mock::MockHyprctl;
-        use crate::hyprctl::HyprClient;
+        use crate::compositor::Window;
+        use crate::hyprland::mock::MockHyprland;
         use crate::process::mock::MockProcessInfo;
         let dir = TempDir::new().unwrap();
-        let window = |x: i32| HyprClient {
+        let window = |x: i32| Window {
             address: "0x1".into(),
             class: "foot".into(),
             initial_class: "foot".into(),
@@ -211,7 +211,7 @@ mod tests {
         proc.add(10, "foot", &["foot"], "/w");
         let cfg = config();
         let save = |frames| {
-            let hypr = MockHyprctl::new(vec![frames]);
+            let hypr = MockHyprland::new(vec![frames]);
             let opts = SaveOptions {
                 only_if_changed: true,
                 ..Default::default()

@@ -18,8 +18,7 @@
 //! [`Arrangement`](crate::compositor::Arrangement), which every layout has
 //! one kind of; how the compositor is brought to it is the backend's affair.
 
-use crate::compositor::{Arrangement, Column, Direction, Split};
-use crate::hyprctl::{HyprClient, HyprMonitor, HyprWorkspace, HyprctlClient};
+use crate::compositor::{Arrangement, Column, Direction, Output, Split, Window};
 use crate::session::{Axis, LayoutColumn, LayoutNode, Workspace};
 use crate::workspace::WorkspaceRef;
 
@@ -158,85 +157,6 @@ impl Default for LayoutOptions {
 }
 
 impl LayoutOptions {
-    /// What the running compositor is configured with, defaults where a
-    /// value cannot be read.
-    pub fn read(hyprctl: &dyn HyprctlClient) -> Self {
-        let d = LayoutOptions::default();
-        let mut values = hyprctl
-            .get_options(&[
-                "general.gaps_in",
-                "general.border_size",
-                "general.layout",
-                "dwindle.preserve_split",
-                "dwindle.split_width_multiplier",
-                "master.orientation",
-                "scrolling.direction",
-                "general.gaps_out",
-                "group.groupbar.enabled",
-                "group.groupbar.gaps_out",
-                "group.groupbar.keep_upper_gap",
-                "group.groupbar.indicator_height",
-                "group.groupbar.indicator_gap",
-                "group.groupbar.height",
-                "group.groupbar.gradients",
-                "group.groupbar.render_titles",
-            ])
-            .into_iter();
-        let mut next = || values.next().flatten();
-        let text = |v: Option<serde_json::Value>, default: String| {
-            v.and_then(|v| v.get("str").and_then(|s| s.as_str()).map(String::from))
-                .unwrap_or(default)
-        };
-        let flag = |v: Option<serde_json::Value>, default: bool| {
-            v.as_ref().and_then(option_flag).unwrap_or(default)
-        };
-        // Struct fields are evaluated in the order written, which is the
-        // order asked for above.
-        let gaps_in = next().as_ref().and_then(option_number).unwrap_or(5.0);
-        let border = next().as_ref().and_then(option_number).unwrap_or(1.0);
-        let mut out = LayoutOptions {
-            layout: text(next(), d.layout),
-            gap: (2.0 * gaps_in + 2.0 * border).round() as i32,
-            preserve_split: flag(next(), d.preserve_split),
-            split_width_multiplier: next()
-                .as_ref()
-                .and_then(option_number)
-                .map(|v| v as f32)
-                .unwrap_or(d.split_width_multiplier),
-            master_orientation: text(next(), d.master_orientation),
-            scrolling_direction: text(next(), d.scrolling_direction),
-            outer: next().as_ref().and_then(option_sides).unwrap_or(d.outer),
-            border: border.round() as i32,
-            group_bar: 0,
-            elsewhere: vec![],
-        };
-        if flag(next(), true) {
-            let mut number = |default: f64| {
-                let v = next();
-                v.as_ref().and_then(option_number).unwrap_or(default) as i32
-            };
-            let (gap, keeps_upper) = (number(2.0), number(1.0));
-            let (line, line_gap, height) = (number(3.0), number(0.0), number(14.0));
-            let written = number(0.0) + number(1.0) > 0;
-            out.group_bar =
-                gap * (1 + keeps_upper) + line + line_gap + if written { height } else { 0 };
-        }
-        out.elsewhere = hyprctl
-            .get_workspaces()
-            .into_iter()
-            .filter(|w| !w.tiled_layout.is_empty() && w.tiled_layout != out.layout)
-            .map(
-                |HyprWorkspace {
-                     id,
-                     name,
-                     tiled_layout,
-                     ..
-                 }| { (WorkspaceRef::new(id, name).selector(), tiled_layout) },
-            )
-            .collect();
-        out
-    }
-
     /// These settings as they apply on one workspace.
     pub fn on(&self, workspace: &WorkspaceRef) -> LayoutOptions {
         let mut out = self.clone();
@@ -263,7 +183,6 @@ impl LayoutOptions {
     /// Whether a workspace saved as `kind` is tiled the same way here. The
     /// side of a master is a detail that rebuilding takes care of.
     pub fn suits(&self, kind: &str) -> bool {
-        let family = |k: &str| k.split('-').next().unwrap_or(k).to_string();
         self.kind().is_some_and(|k| family(&k) == family(kind))
     }
 
@@ -276,41 +195,6 @@ impl LayoutOptions {
             Axis::Vertical
         }
     }
-}
-
-/// A yes or no from a `getoption` reply, which older versions report as a
-/// number.
-pub fn option_flag(v: &serde_json::Value) -> Option<bool> {
-    v.get("bool")
-        .and_then(|b| b.as_bool())
-        .or_else(|| v.get("int").and_then(|i| i.as_i64()).map(|i| i != 0))
-}
-
-/// A number from a `getoption` reply: `int`, `float`, or the first value of
-/// a `css` quadruple such as `"5 5 5 5"`.
-fn option_number(v: &serde_json::Value) -> Option<f64> {
-    v.get("int")
-        .and_then(|i| i.as_f64())
-        .or_else(|| v.get("float").and_then(|f| f.as_f64()))
-        .or_else(|| {
-            v.get("css")
-                .and_then(|c| c.as_str())
-                .and_then(|c| c.split_whitespace().next())
-                .and_then(|n| n.parse().ok())
-        })
-}
-
-/// The four sides of a `css` value: top, right, bottom, left.
-fn option_sides(v: &serde_json::Value) -> Option<[i32; 4]> {
-    let Some(css) = v.get("css").and_then(|c| c.as_str()) else {
-        return option_number(v).map(|n| [n.round() as i32; 4]);
-    };
-    let sides: Vec<i32> = css
-        .split_whitespace()
-        .filter_map(|n| n.parse::<f64>().ok())
-        .map(|n| n.round() as i32)
-        .collect();
-    sides.try_into().ok()
 }
 
 const MASTER_SIDES: [&str; 4] = ["left", "right", "top", "bottom"];
@@ -424,12 +308,96 @@ pub struct Reading {
     pub notes: Vec<String>,
 }
 
-/// Read a workspace from its windows, `(index, window)`, tiled ones and
-/// others, on the monitor it is on.
+/// How the workspaces of a compositor are tiled.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tiling {
+    /// It does not say: this is worked out from where the windows are.
+    Inferred(LayoutOptions),
+    /// It says.
+    Told {
+        /// What it calls the one way it tiles.
+        kind: &'static str,
+        workspaces: Vec<Told>,
+    },
+}
+
+/// A workspace as the compositor describes it. A tile is named by its
+/// window's address, a group by that of its first tab.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Told {
+    /// By [selector](WorkspaceRef::selector).
+    pub workspace: String,
+    /// `None` for one that has no counterpart here.
+    pub windows: Option<Arrangement<String>>,
+    pub notes: Vec<String>,
+}
+
+impl Default for Tiling {
+    fn default() -> Self {
+        Tiling::Inferred(LayoutOptions::default())
+    }
+}
+
+impl Tiling {
+    /// How one workspace is tiled, as far as it can be told. The windows are
+    /// all there are on it, `(index, window)`, on `monitor`.
+    pub fn read(
+        &self,
+        workspace: &WorkspaceRef,
+        windows: &[(usize, &Window)],
+        monitor: Option<&Output>,
+    ) -> Option<Reading> {
+        match self {
+            Tiling::Inferred(opts) => read(workspace, windows, monitor, opts),
+            Tiling::Told { kind, workspaces } => {
+                let selector = workspace.selector();
+                let told = workspaces.iter().find(|t| t.workspace == selector)?;
+                let index = |address: &String| {
+                    let named = |(_, w): &&(usize, &Window)| w.address == *address;
+                    windows.iter().find(named).map(|(i, _)| *i)
+                };
+                let here = told.windows.as_ref().and_then(|a| a.keep(index));
+                if here.is_none() && told.notes.is_empty() {
+                    return None;
+                }
+                Some(Reading::of(kind, here, told.notes.clone()))
+            }
+        }
+    }
+
+    /// What kind of layout a workspace has, by name, and whether a workspace
+    /// saved with layout `kind` can be put back on it.
+    pub fn suits(&self, workspace: &WorkspaceRef, kind: &str) -> Result<(), String> {
+        let (suits, here) = match self {
+            Tiling::Inferred(opts) => {
+                let here = opts.on(workspace);
+                (here.suits(kind), here.kind().unwrap_or(here.layout))
+            }
+            Tiling::Told { kind: here, .. } => (family(here) == family(kind), here.to_string()),
+        };
+        if suits {
+            Ok(())
+        } else {
+            Err(format!("it was tiled as {kind}, and is {here} now"))
+        }
+    }
+}
+
+/// Layouts that make the same shapes. Any tree of splits is one, whoever
+/// drew it.
+fn family(kind: &str) -> &str {
+    match kind.split('-').next().unwrap_or(kind) {
+        "dwindle" | "tree" => "tree",
+        other => other,
+    }
+}
+
+/// Read a workspace from where its windows are, `(index, window)`, tiled
+/// ones and others, on the monitor it is on.
 pub fn read(
     workspace: &WorkspaceRef,
-    windows: &[(usize, &HyprClient)],
-    monitor: Option<&HyprMonitor>,
+    windows: &[(usize, &Window)],
+    monitor: Option<&Output>,
     opts: &LayoutOptions,
 ) -> Option<Reading> {
     let opts = opts.on(workspace);
@@ -464,7 +432,7 @@ pub fn read(
 
 /// Where windows can be tiled on a monitor, as the rectangle a single one
 /// would have.
-fn tiled_area(m: &HyprMonitor, opts: &LayoutOptions) -> Rect {
+fn tiled_area(m: &Output, opts: &LayoutOptions) -> Rect {
     let turned = m.transform % 2 == 1;
     let (w, h) = if turned {
         (m.height, m.width)
@@ -487,7 +455,7 @@ fn tiled_area(m: &HyprMonitor, opts: &LayoutOptions) -> Rect {
 /// group by its first tab, with its tab bar counted in, and a window that is
 /// fullscreen by the space the others leave free.
 pub fn tiles(
-    windows: &[(usize, &HyprClient)],
+    windows: &[(usize, &Window)],
     area: Option<Rect>,
     opts: &LayoutOptions,
 ) -> Result<Vec<(usize, Rect)>, String> {
@@ -501,7 +469,7 @@ pub fn tiles(
         if first.is_some_and(|a| *a != w.address) {
             continue;
         }
-        let member = |o: &&(usize, &HyprClient)| w.grouped.contains(&o.1.address);
+        let member = |o: &&(usize, &Window)| w.grouped.contains(&o.1.address);
         let fullscreen =
             w.fullscreen > 0 || windows.iter().filter(member).any(|(_, o)| o.fullscreen > 0);
         if fullscreen {
@@ -785,6 +753,31 @@ pub fn saved(ws: &Workspace) -> Option<Arrangement<usize>> {
 }
 
 impl Reading {
+    /// What a compositor said, as if it had been read.
+    fn of(kind: &str, windows: Option<Arrangement<usize>>, notes: Vec<String>) -> Self {
+        let mut out = Reading {
+            kind: Some(kind.to_string()),
+            notes,
+            ..Default::default()
+        };
+        match windows {
+            Some(Arrangement::Tree(tree)) => out.tree = Some(nodes(&tree)),
+            Some(Arrangement::Columns(columns)) => {
+                out.columns = columns
+                    .into_iter()
+                    .map(|c| LayoutColumn {
+                        width: c.share,
+                        clients: c.tiles,
+                    })
+                    .collect();
+            }
+            // Nobody who has masters says so.
+            Some(Arrangement::Master { .. }) | None => return out,
+        }
+        out.confidence = 1.0;
+        out
+    }
+
     pub fn arrangement(&self) -> Option<Arrangement<usize>> {
         saved(&Workspace {
             workspace: WorkspaceRef::new(0, ""),
@@ -819,6 +812,18 @@ fn arrangement(tree: &LayoutNode, kind: &str) -> Option<Arrangement<usize>> {
         masters,
         stack,
     })
+}
+
+fn nodes(split: &Split<usize>) -> LayoutNode {
+    match split {
+        Split::Tile(client) => LayoutNode::Leaf { client: *client },
+        Split::Pair { axis, ratio, a, b } => LayoutNode::Split {
+            axis: *axis,
+            ratio: *ratio,
+            a: Box::new(nodes(a)),
+            b: Box::new(nodes(b)),
+        },
+    }
 }
 
 fn splits(node: &LayoutNode) -> Split<usize> {
@@ -1039,32 +1044,6 @@ pub(crate) mod tests {
         assert_eq!(center.kind(), None);
     }
 
-    #[test]
-    fn options_are_read_from_getoption_replies() {
-        let mut hypr = crate::hyprctl::mock::MockHyprctl::default();
-        for (k, v) in [
-            ("general.gaps_in", serde_json::json!({"css": "8 8 8 8"})),
-            ("general.border_size", serde_json::json!({"int": 2})),
-            ("dwindle.preserve_split", serde_json::json!({"bool": true})),
-            ("general.layout", serde_json::json!({"str": "master"})),
-            ("master.orientation", serde_json::json!({"str": "right"})),
-            ("general.gaps_out", serde_json::json!({"css": "1 2 3 4"})),
-            ("group.groupbar.height", serde_json::json!({"int": 20})),
-        ] {
-            hypr.options.insert(k.to_string(), v);
-        }
-        let o = LayoutOptions::read(&hypr);
-        assert_eq!(o.gap, 20);
-        assert!(o.preserve_split);
-        assert_eq!(o.kind().as_deref(), Some("master-right"));
-        assert_eq!((o.outer, o.group_bar), ([1, 2, 3, 4], 27));
-        assert_eq!(
-            LayoutOptions::read(&crate::hyprctl::mock::MockHyprctl::default()),
-            LayoutOptions::default(),
-            "unreadable options are Hyprland's defaults"
-        );
-    }
-
     /// xorshift: deterministic, so a failure reproduces.
     struct Rng(u64);
     impl Rng {
@@ -1231,7 +1210,7 @@ pub(crate) mod tests {
         assert_eq!((masters, stack), (vec![1], vec![2]), "somebody leads");
     }
 
-    fn window(address: &str, at: [i32; 2], size: [i32; 2]) -> HyprClient {
+    fn window(address: &str, at: [i32; 2], size: [i32; 2]) -> Window {
         serde_json::from_value(serde_json::json!({
             "address": address, "class": address, "at": at, "size": size,
             "workspace": {"id": 3, "name": "3"}, "pid": 1,
@@ -1239,15 +1218,15 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn screen() -> HyprMonitor {
+    fn screen() -> Output {
         serde_json::from_value(serde_json::json!({
             "id": 0, "name": "MAIN", "width": 1920, "height": 1080,
         }))
         .unwrap()
     }
 
-    fn read_all(windows: &[HyprClient], opts: &LayoutOptions) -> Reading {
-        let windows: Vec<(usize, &HyprClient)> = windows.iter().enumerate().collect();
+    fn read_all(windows: &[Window], opts: &LayoutOptions) -> Reading {
+        let windows: Vec<(usize, &Window)> = windows.iter().enumerate().collect();
         read(&WorkspaceRef::new(3, "3"), &windows, Some(&screen()), opts).unwrap()
     }
 

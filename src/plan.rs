@@ -14,10 +14,10 @@
 use crate::browsers::profile_argv;
 use crate::compositor::Action;
 pub use crate::compositor::Geometry;
+use crate::compositor::{Output, Window};
 use crate::config::Config;
 use crate::config::MissingMonitor;
 use crate::config::{GroupMode, LayoutMode};
-use crate::hyprctl::{HyprClient, HyprMonitor};
 use crate::layout;
 use crate::matching;
 use crate::provider::ProviderSet;
@@ -154,8 +154,8 @@ pub struct RestorePlan {
 /// passed in rather than probed, which keeps this pure.
 pub fn plan(
     session: &Session,
-    live: &[HyprClient],
-    monitors: Option<&[HyprMonitor]>,
+    live: &[Window],
+    monitors: Option<&[Output]>,
     config: &Config,
     opts: &RestoreOptions,
     use_uwsm: bool,
@@ -189,7 +189,7 @@ pub fn plan(
     // Which saved windows are already on screen, paired the way the sweep
     // pairs arrivals. A terminal open on workspace 2 is the one saved there,
     // so it is the one saved on workspace 1 that is missing.
-    let open: HashMap<usize, &HyprClient> = if opts.missing_only || opts.layout_only {
+    let open: HashMap<usize, &Window> = if opts.missing_only || opts.layout_only {
         already_on_screen(session, live)
     } else {
         HashMap::new()
@@ -253,15 +253,12 @@ pub fn plan(
 /// Which live window each saved one is. In the compositor run it was saved
 /// in, a window is known by its address; anything else is matched the way
 /// the sweep matches arrivals.
-fn already_on_screen<'a>(
-    session: &Session,
-    live: &'a [HyprClient],
-) -> HashMap<usize, &'a HyprClient> {
+fn already_on_screen<'a>(session: &Session, live: &'a [Window]) -> HashMap<usize, &'a Window> {
     // A terminal elsewhere is not the one a context on workspace 3 wants.
     let live = crate::context::within_scope(session, live);
-    let mut open: HashMap<usize, &HyprClient> = HashMap::new();
+    let mut open: HashMap<usize, &Window> = HashMap::new();
     for (i, client) in session.clients.iter().enumerate() {
-        let same = |w: &&&HyprClient| w.address == client.address && w.class == client.class;
+        let same = |w: &&&Window| w.address == client.address && w.class == client.class;
         if let Some(window) = live.iter().find(same) {
             open.insert(i, window);
         }
@@ -269,7 +266,7 @@ fn already_on_screen<'a>(
     let left: Vec<usize> = (0..session.clients.len())
         .filter(|i| !open.contains_key(i))
         .collect();
-    let windows: Vec<&HyprClient> = live
+    let windows: Vec<&Window> = live
         .iter()
         .copied()
         .filter(|w| !open.values().any(|o| o.address == w.address))
@@ -287,13 +284,13 @@ fn already_on_screen<'a>(
 /// A plan being put together.
 struct Planner<'a> {
     session: &'a Session,
-    live: &'a [HyprClient],
+    live: &'a [Window],
     config: &'a Config,
     opts: &'a RestoreOptions,
     use_uwsm: bool,
     geometry: BTreeMap<usize, Geometry>,
     /// Saved windows that are already on screen, and as which.
-    open: HashMap<usize, &'a HyprClient>,
+    open: HashMap<usize, &'a Window>,
     /// Workspaces that are arranged once their windows are there.
     arranged: HashSet<String>,
     steps: Vec<Step>,
@@ -418,7 +415,7 @@ impl<'a> Planner<'a> {
         }
         // A window that is none of ours keeps its place. One of ours that
         // belongs elsewhere is about to go there, if windows are moved.
-        let ours = |w: &HyprClient| {
+        let ours = |w: &Window| {
             self.open.iter().any(|(i, o)| {
                 o.address == w.address && (self.opts.layout_only || on_tiles.contains(i))
             })
@@ -464,7 +461,7 @@ impl<'a> Planner<'a> {
 
     /// Whether these windows are open and in one group already.
     fn still_grouped(&self, members: &[usize]) -> bool {
-        let open: Option<Vec<&&HyprClient>> = members.iter().map(|i| self.open.get(i)).collect();
+        let open: Option<Vec<&&Window>> = members.iter().map(|i| self.open.get(i)).collect();
         open.is_some_and(|open| {
             open[0].grouped.len() == open.len()
                 && open.iter().all(|w| open[0].grouped.contains(&w.address))
@@ -773,6 +770,7 @@ pub fn render(plan: &RestorePlan, opts: &RestoreOptions) -> RestoreReport {
         groups_unrestored: plan.groups_unrestored,
         ..Default::default()
     };
+    let sent = format!("  {} ", crate::compositor::current().command());
     let out = &mut report.details;
     for step in &plan.steps {
         match step {
@@ -806,7 +804,7 @@ pub fn render(plan: &RestorePlan, opts: &RestoreOptions) -> RestoreReport {
                 ..
             } => {
                 out.push(format!("[dry-run] {class} → {command}"));
-                out.push(format!("  hyprctl dispatch {call}"));
+                out.push(format!("{sent}{call}"));
             }
             Step::SpawnProfile {
                 class,
@@ -818,7 +816,7 @@ pub fn render(plan: &RestorePlan, opts: &RestoreOptions) -> RestoreReport {
                 out.push(format!(
                     "[dry-run] {class} profile \"{name}\" → ws {workspace}"
                 ));
-                out.push(format!("  hyprctl dispatch {call}"));
+                out.push(format!("{sent}{call}"));
             }
             Step::MoveWorkspace {
                 workspace,
@@ -829,10 +827,10 @@ pub fn render(plan: &RestorePlan, opts: &RestoreOptions) -> RestoreReport {
                 if let Some(reason) = reason {
                     out.push(format!("workspace {workspace} → {monitor}: {reason}"));
                 }
-                out.push(format!("  hyprctl dispatch {call}"));
+                out.push(format!("{sent}{call}"));
             }
             Step::Focus { call } => {
-                out.push(format!("  hyprctl dispatch {call}"));
+                out.push(format!("{sent}{call}"));
             }
             Step::MonitorMissing { workspace, monitor } => {
                 if opts.verbose {
@@ -848,7 +846,7 @@ pub fn render(plan: &RestorePlan, opts: &RestoreOptions) -> RestoreReport {
             }
             Step::Place { class, calls, .. } => {
                 out.push(format!("[place] {class}"));
-                out.extend(calls.iter().map(|c| format!("  hyprctl dispatch {c}")));
+                out.extend(calls.iter().map(|c| format!("{sent}{c}")));
             }
             Step::Arrange {
                 workspace,
@@ -876,7 +874,7 @@ pub fn render(plan: &RestorePlan, opts: &RestoreOptions) -> RestoreReport {
     if !opts.verbose {
         // What is sent to the compositor is for debugging; what will happen
         // is for everybody.
-        out.retain(|line| !line.starts_with("  hyprctl dispatch "));
+        out.retain(|line| !line.starts_with(&sent));
     }
     report
 }
@@ -886,7 +884,7 @@ mod tests {
     use super::*;
     use crate::session::{BrowserProfile, LaunchInfo, Monitor};
 
-    // No HyprctlClient anywhere in here: a plan is a function of the saved
+    // No Compositor anywhere in here: a plan is a function of the saved
     // session and a snapshot of the desktop, and is tested as one.
 
     fn saved(class: &str, ws: (i32, &str), x: i32) -> SessionClient {
@@ -916,8 +914,8 @@ mod tests {
         }
     }
 
-    fn live(class: &str, ws: (i32, &str)) -> HyprClient {
-        HyprClient {
+    fn live(class: &str, ws: (i32, &str)) -> Window {
+        Window {
             address: format!("0x{class}"),
             class: class.to_string(),
             initial_class: class.to_string(),
@@ -961,11 +959,11 @@ mod tests {
         toml::from_str("").unwrap()
     }
 
-    fn attached(names: &[&str]) -> Vec<HyprMonitor> {
+    fn attached(names: &[&str]) -> Vec<Output> {
         names
             .iter()
             .enumerate()
-            .map(|(i, name)| HyprMonitor {
+            .map(|(i, name)| Output {
                 id: i as i32,
                 name: name.to_string(),
                 width: 1920,
@@ -1643,7 +1641,7 @@ mod tests {
     fn layout_only_rebuilds_trees_whose_windows_are_open() {
         let s = tree_session(true);
         let both = [live("foot", (2, "2")), live("code", (7, "7"))];
-        let arranged = |mode, desktop: &[HyprClient]| {
+        let arranged = |mode, desktop: &[Window]| {
             plan(&s, desktop, None, &with_layout(mode), &layout_only(), false)
                 .steps
                 .iter()
@@ -1706,7 +1704,7 @@ mod tests {
     #[test]
     fn layout_only_says_nothing_of_a_group_that_is_still_one() {
         let s = group_session();
-        let grouped = |tabs: &[&str]| -> Vec<HyprClient> {
+        let grouped = |tabs: &[&str]| -> Vec<Window> {
             ["foot", "code"]
                 .iter()
                 .map(|class| {
@@ -1716,9 +1714,8 @@ mod tests {
                 })
                 .collect()
         };
-        let unrestored = |d: &[HyprClient]| {
-            plan(&s, d, None, &config(), &layout_only(), false).groups_unrestored
-        };
+        let unrestored =
+            |d: &[Window]| plan(&s, d, None, &config(), &layout_only(), false).groups_unrestored;
         assert_eq!(unrestored(&grouped(&["0xfoot", "0xcode"])), 0);
         assert_eq!(unrestored(&grouped(&[])), 1);
     }

@@ -1,59 +1,25 @@
 //! Keeping the saved session fresh: a systemd timer, a polling daemon, and
 //! an event-driven watcher.
 //!
-//! The watcher is the one to prefer. Hyprland publishes layout changes on its
-//! event socket, so a save can follow the last change by a couple of seconds
+//! The watcher is the one to prefer. The compositor publishes layout changes
+//! as they happen, so a save can follow the last change by a couple of seconds
 //! instead of arriving up to a minute late — while staying idle when nothing
 //! moves.
 
+use crate::compositor::{current, Happening};
 use crate::config::Config;
 use crate::hooks::{self, Event};
 use crate::logging::log;
 use crate::save::{perform_save, write_guarded, SaveOptions, SaveOutcome};
 use crate::session::{autosave_name_now, list_autosave_sessions, load_session, rotate_autosaves};
 use chrono::{DateTime, Utc};
-use std::io::{BufRead, BufReader};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const SERVICE_NAME: &str = "hyprwake-autosave.service";
 const TIMER_NAME: &str = "hyprwake-autosave.timer";
 
-// ── Event filtering and debouncing (pure, unit-tested) ─────────────────────
-
-/// Hyprland events that change the window layout. Title and focus events are
-/// deliberately absent: they fire constantly and change nothing worth saving.
-const LAYOUT_EVENTS: &[&str] = &[
-    "openwindow",
-    "closewindow",
-    "movewindow",
-    "movewindowv2",
-    "changefloatingmode",
-    "fullscreen",
-    "pin",
-    "movewindowtoworkspace",
-    "movewindowtoworkspacev2",
-    // Groups and workspaces change what a restore rebuilds.
-    "togglegroup",
-    "moveintogroup",
-    "moveoutofgroup",
-    "moveworkspace",
-    "moveworkspacev2",
-    "renameworkspace",
-];
-
-pub fn is_layout_event(line: &str) -> bool {
-    let name = line.split_once(">>").map(|(n, _)| n).unwrap_or(line);
-    LAYOUT_EVENTS.contains(&name)
-}
-
-/// Events that change which monitors there are. Each has a `v2` twin.
-fn is_monitor_event(line: &str) -> bool {
-    ["monitoradded>>", "monitorremoved>>"]
-        .iter()
-        .any(|e| line.starts_with(e))
-}
+// ── When to save (pure, unit-tested) ───────────────────────────────────────
 
 /// Decides when the watcher next has something to do.
 ///
@@ -187,11 +153,8 @@ pub fn watch(
         other => std::io::Error::new(std::io::ErrorKind::AddrInUse, other.to_string()),
     })?;
 
-    let path = crate::hyprctl::socket_path(".socket2.sock").ok_or_else(|| {
-        std::io::Error::other("HYPRLAND_INSTANCE_SIGNATURE is not set; is Hyprland running?")
-    })?;
-    let stream = UnixStream::connect(&path)?;
-    log(format!("watch: connected to {}", path.display()));
+    let mut events = current().events()?;
+    log(format!("watch: following {}", current().name()));
     // Announced only once the lock is held and the socket is open, so the
     // message is never a claim about a watcher that did not start.
     println!("Watching for layout changes; saving '{name}' when things settle.");
@@ -205,37 +168,21 @@ pub fn watch(
         Duration::from_secs(config.general.recheck_secs),
         Instant::now(),
     );
-    let mut reader = BufReader::new(stream);
-    // Bytes, not text: Hyprland cuts a long event short wherever that falls,
-    // which can be inside a character. And kept across a timeout, which can
-    // fall inside a line.
-    let mut line: Vec<u8> = Vec::new();
-
     loop {
         let wait = schedule
             .next()
             .map(|at| at.saturating_duration_since(Instant::now()));
         if wait != Some(Duration::ZERO) {
-            // Zero would mean "no timeout" to the kernel, hence the floor.
-            reader
-                .get_ref()
-                .set_read_timeout(wait.map(|w| w.max(Duration::from_millis(1))))?;
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) => {
-                    log("watch: event socket closed, exiting");
+            match events.next(wait)? {
+                Happening::Layout => schedule.on_event(Instant::now(), Utc::now()),
+                Happening::Outputs if config.monitors.hotplug => {
+                    schedule.on_monitors(Instant::now());
+                }
+                Happening::Outputs | Happening::Nothing => {}
+                Happening::Ending | Happening::Gone => {
+                    log("watch: the compositor is ending, and so is this");
                     return Ok(());
                 }
-                Ok(_) => {
-                    let event = String::from_utf8_lossy(&line);
-                    if is_layout_event(event.trim_end()) {
-                        schedule.on_event(Instant::now(), Utc::now());
-                    } else if config.monitors.hotplug && is_monitor_event(&event) {
-                        schedule.on_monitors(Instant::now());
-                    }
-                    line.clear();
-                }
-                Err(e) if is_timeout(&e) => {}
-                Err(e) => return Err(e),
             }
         }
         if let Some(due) = schedule.due(Instant::now()) {
@@ -257,7 +204,7 @@ fn tick(due: Due, schedule: &mut Schedule, name: &str, sessions_dir: &Path, conf
         return;
     }
     if due == Due::Monitors {
-        crate::hotplug::rearrange(&crate::hyprctl::RealHyprctl, name, sessions_dir, config);
+        crate::hotplug::rearrange(current(), name, sessions_dir, config);
         return;
     }
     let opts = SaveOptions {
@@ -281,13 +228,6 @@ fn tick(due: Due, schedule: &mut Schedule, name: &str, sessions_dir: &Path, conf
         // still the last whole one.
         Some(SaveOutcome::RefusedEmpty { .. }) | None => {}
     }
-}
-
-fn is_timeout(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-    )
 }
 
 /// Save on a fixed interval. Simpler than [`watch`] and independent of the
@@ -320,13 +260,12 @@ fn save_now(
     config: &Config,
     opts: &SaveOptions,
 ) -> Option<SaveOutcome> {
-    let hyprctl = crate::hyprctl::RealHyprctl;
     let process = crate::process::RealProcessInfo;
     let vars = [("SESSION", name)];
     if hooks::run(&config.hooks, Event::PreSave, &vars).is_err() {
         return None;
     }
-    match perform_save(name, sessions_dir, config, &hyprctl, &process, opts) {
+    match perform_save(name, sessions_dir, config, current(), &process, opts) {
         Ok(outcome) => {
             if matches!(outcome, SaveOutcome::Saved(_)) {
                 let _ = hooks::run(&config.hooks, Event::PostSave, &vars);
@@ -346,10 +285,10 @@ fn save_now(
 /// one before it: a timer that fires during a logout must not leave an empty
 /// snapshot as the newest, which is the one a restore falls back on.
 pub fn run_once(sessions_dir: &Path, config: &Config) -> Result<(usize, usize), String> {
-    let hyprctl = crate::hyprctl::RealHyprctl;
     let process = crate::process::RealProcessInfo;
-    let session = crate::capture::capture_session(&autosave_name_now(), &hyprctl, &process, config)
-        .map_err(|e| e.to_string())?;
+    let session =
+        crate::capture::capture_session(&autosave_name_now(), current(), &process, config)
+            .map_err(|e| e.to_string())?;
     store_autosave(session, sessions_dir, config)
 }
 
@@ -463,35 +402,6 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    #[test]
-    fn layout_events_are_recognised() {
-        assert!(is_layout_event("openwindow>>0x1,2,foot,title"));
-        assert!(is_layout_event("closewindow>>0x1"));
-        assert!(is_layout_event("movewindowv2>>0x1,3,3"));
-        assert!(is_layout_event("changefloatingmode>>0x1,1"));
-        // Measured against Hyprland 0.56.2: groups and workspace moves have
-        // events of their own.
-        assert!(is_layout_event("togglegroup>>1,0x1,0x2"));
-        assert!(is_layout_event("moveworkspacev2>>3,3,HDMI-A-1"));
-        assert!(is_layout_event("renameworkspace>>3,mail"));
-    }
-
-    #[test]
-    fn noisy_events_are_ignored() {
-        // These fire on every keystroke in a shell; saving on them would
-        // rewrite the session file continuously.
-        assert!(!is_layout_event("windowtitle>>0x1"));
-        assert!(!is_layout_event("windowtitlev2>>0x1,some title"));
-        assert!(!is_layout_event("activewindow>>foot,title"));
-        assert!(!is_layout_event("activewindowv2>>0x1"));
-        assert!(!is_layout_event("mouseenter>>"));
-    }
-
-    #[test]
-    fn a_prefix_alone_is_not_an_event_name() {
-        assert!(!is_layout_event("openwindowextra>>0x1"));
-    }
-
     const MS: fn(u64) -> Duration = Duration::from_millis;
 
     #[test]
@@ -548,8 +458,6 @@ mod tests {
         assert_eq!(s.due(t0 + MS(1600)), None);
         assert_eq!(s.due(t0 + MS(2200)), Some(Due::Monitors));
         assert_eq!(s.due(t0 + MS(2210)), Some(Due::Settled));
-        assert!(is_monitor_event("monitoradded>>DP-1"));
-        assert!(!is_monitor_event("monitoraddedv2>>1,DP-1,Dell"), "its twin");
     }
 
     /// Autosaves are named by the minute, so the guard that compares a save

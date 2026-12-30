@@ -1,7 +1,7 @@
 //! What was closed lately, as a session that can be reopened.
 
+use crate::compositor::Window;
 use crate::history;
-use crate::hyprctl::HyprClient;
 use crate::session::{Session, SessionClient};
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
@@ -16,7 +16,7 @@ pub fn closed_since(
     history_dir: &Path,
     name: &str,
     instance: &str,
-    live: &[HyprClient],
+    live: &[Window],
     since: DateTime<Utc>,
 ) -> Option<Session> {
     let mut seen: HashSet<(String, String)> = live
@@ -70,8 +70,8 @@ mod tests {
     use crate::workspace::WorkspaceRef;
     use chrono::Duration;
 
-    fn window(class: &str, address: &str) -> HyprClient {
-        HyprClient {
+    fn window(class: &str, address: &str) -> Window {
+        Window {
             address: address.into(),
             class: class.into(),
             initial_class: class.into(),
@@ -105,7 +105,7 @@ mod tests {
         history::record(&s, dir, 14).unwrap();
     }
 
-    fn undo(dir: &Path, live: &[HyprClient], instance: &str) -> Vec<String> {
+    fn undo(dir: &Path, live: &[Window], instance: &str) -> Vec<String> {
         let since = Utc::now() - Duration::minutes(10);
         closed_since(dir, "latest", instance, live, since)
             .map(|s| s.clients.into_iter().map(|c| c.address).collect())
