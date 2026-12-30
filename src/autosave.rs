@@ -48,6 +48,13 @@ pub fn is_layout_event(line: &str) -> bool {
     LAYOUT_EVENTS.contains(&name)
 }
 
+/// Events that change which monitors there are. Each has a `v2` twin.
+fn is_monitor_event(line: &str) -> bool {
+    ["monitoradded>>", "monitorremoved>>"]
+        .iter()
+        .any(|e| line.starts_with(e))
+}
+
 /// Decides when the watcher next has something to do.
 ///
 /// Pure: time comes in as an argument. The watcher sleeps until
@@ -65,10 +72,17 @@ pub struct Schedule {
     /// you closed them.
     retry: Option<Instant>,
     checked: Instant,
+    /// The last time a monitor came or went.
+    monitors: Option<Instant>,
 }
+
+/// How long monitors get to settle: a dock announces its own one at a time.
+const MONITORS_SETTLE: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Due {
+    /// Another set of monitors is attached, and has settled.
+    Monitors,
     /// The desktop changed and has settled.
     Settled,
     /// Nothing was announced, but a resize never is.
@@ -84,12 +98,17 @@ impl Schedule {
             intact_until: None,
             retry: None,
             checked: now,
+            monitors: None,
         }
     }
 
     pub fn on_event(&mut self, now: Instant, wall: DateTime<Utc>) {
         self.pending = Some(now);
         self.intact_until.get_or_insert(wall);
+    }
+
+    pub fn on_monitors(&mut self, now: Instant) {
+        self.monitors = Some(now);
     }
 
     /// Look again shortly, without having learned anything.
@@ -102,6 +121,11 @@ impl Schedule {
     }
 
     pub fn next(&self) -> Option<Instant> {
+        // Nothing is saved in between: the compositor has just thrown the
+        // workspaces of a detached monitor together.
+        if let Some(last) = self.monitors {
+            return Some(last + MONITORS_SETTLE);
+        }
         if let Some(last) = self.pending {
             return Some(last + self.quiet);
         }
@@ -115,6 +139,11 @@ impl Schedule {
     pub fn due(&mut self, now: Instant) -> Option<Due> {
         if self.next().is_none_or(|at| now < at) {
             return None;
+        }
+        if self.monitors.take().is_some() {
+            // What moved is then saved, as any other change.
+            self.pending = Some(now);
+            return Some(Due::Monitors);
         }
         let settled = self.pending.take().is_some() || self.retry.is_some_and(|at| now >= at);
         self.checked = now;
@@ -200,6 +229,8 @@ pub fn watch(
                     let event = String::from_utf8_lossy(&line);
                     if is_layout_event(event.trim_end()) {
                         schedule.on_event(Instant::now(), Utc::now());
+                    } else if config.monitors.hotplug && is_monitor_event(&event) {
+                        schedule.on_monitors(Instant::now());
                     }
                     line.clear();
                 }
@@ -218,7 +249,15 @@ fn tick(due: Due, schedule: &mut Schedule, name: &str, sessions_dir: &Path, conf
     // A desktop being put back is not one to record. The end of the restore
     // is noticed here rather than announced, so look again shortly.
     if crate::runlock::unsettled(&crate::logging::state_dir()) {
-        schedule.postpone(Instant::now());
+        if due == Due::Monitors {
+            schedule.on_monitors(Instant::now());
+        } else {
+            schedule.postpone(Instant::now());
+        }
+        return;
+    }
+    if due == Due::Monitors {
+        crate::hotplug::rearrange(&crate::hyprctl::RealHyprctl, name, sessions_dir, config);
         return;
     }
     let opts = SaveOptions {
@@ -497,6 +536,20 @@ mod tests {
         assert_eq!(s.due(t0 + MS(610)), Some(Due::Settled), "the retry");
         s.accepted();
         assert_eq!((s.next(), s.intact_until()), (None, None));
+    }
+
+    #[test]
+    fn a_dock_is_waited_out_and_nothing_is_saved_meanwhile() {
+        let t0 = Instant::now();
+        let mut s = Schedule::new(MS(10), Duration::ZERO, t0);
+        s.on_monitors(t0);
+        s.on_event(t0, Utc::now());
+        s.on_monitors(t0 + MS(700));
+        assert_eq!(s.due(t0 + MS(1600)), None);
+        assert_eq!(s.due(t0 + MS(2200)), Some(Due::Monitors));
+        assert_eq!(s.due(t0 + MS(2210)), Some(Due::Settled));
+        assert!(is_monitor_event("monitoradded>>DP-1"));
+        assert!(!is_monitor_event("monitoraddedv2>>1,DP-1,Dell"), "its twin");
     }
 
     /// Autosaves are named by the minute, so the guard that compares a save

@@ -185,6 +185,22 @@ pub struct MonitorConfig {
     /// attached. Applies whatever `missing` says.
     #[serde(default)]
     pub remap: BTreeMap<String, String>,
+    /// Whether the watcher puts workspaces back when a monitor is attached
+    /// or detached, as they were when these monitors were last seen together.
+    #[serde(default)]
+    pub hotplug: bool,
+    /// Sessions to arrange the desktop by for given monitors, instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<MonitorProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorProfile {
+    /// Every monitor of the set, by connector or a part of its description
+    /// (make, model, serial).
+    pub monitors: Vec<String>,
+    /// The session whose layout applies to what is open.
+    pub session: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
