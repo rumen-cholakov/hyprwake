@@ -24,6 +24,19 @@ pub struct Session {
     pub name: String,
     pub created_at: DateTime<Utc>,
     pub hyprland_version: String,
+    /// The compositor run it was taken in. A snapshot from another run is
+    /// the desktop as an earlier login left it, which the first save of this
+    /// one must not destroy. Absent before 0.3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    /// The workspaces it is limited to, when it is a context rather than a
+    /// whole desktop; see [`crate::context`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope: Vec<String>,
+    /// Set on a template: the directory `{project}` stands for unless told
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     #[serde(default)]
     pub monitors: Vec<Monitor>,
     /// One entry per workspace present in the snapshot.
@@ -147,6 +160,10 @@ pub enum Axis {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionClient {
+    /// Which window this was, in the compositor run the session names. It
+    /// means nothing in any other.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub address: String,
     pub class: String,
     /// The class the window announced when it first mapped.
     ///
@@ -276,6 +293,8 @@ pub enum SessionError {
     Json(#[from] serde_json::Error),
     #[error("session '{0}' not found")]
     NotFound(String),
+    #[error("'{0}' cannot name a session: use letters, digits, '-', '_', '.' and spaces")]
+    BadName(String),
     #[error(
         "session was written by a newer hyprwake (snapshot schema v{found}, \
          this build understands up to v{supported}) — upgrade hyprwake to read it"
@@ -296,23 +315,44 @@ pub fn session_path(name: &str, sessions_dir: &Path) -> std::path::PathBuf {
     sessions_dir.join(format!("{name}.json"))
 }
 
-/// Write atomically: a session file truncated by a crash mid-write would be
-/// worse than a slightly stale one.
+/// A name becomes a file name, so it must be one: `../notes` would read,
+/// overwrite or delete a file somewhere else.
+pub fn check_name(name: &str) -> Result<(), SessionError> {
+    let fine = !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with(['.', '-', ' '])
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ' | '@' | '+'));
+    if fine {
+        Ok(())
+    } else {
+        Err(SessionError::BadName(name.to_string()))
+    }
+}
+
+/// Write whole, private and durable: a session file truncated by a crash
+/// mid-write would be worse than a slightly stale one.
 pub fn save_session(session: &Session, sessions_dir: &Path) -> Result<(), SessionError> {
-    std::fs::create_dir_all(sessions_dir)?;
-    let path = session_path(&session.name, sessions_dir);
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(session)?)?;
-    std::fs::rename(&tmp, &path)?;
+    check_name(&session.name)?;
+    crate::storage::private_dir(sessions_dir)?;
+    let content = serde_json::to_string_pretty(session)?;
+    crate::storage::replace(
+        &session_path(&session.name, sessions_dir),
+        content.as_bytes(),
+    )?;
     Ok(())
 }
 
 pub fn load_session(name: &str, sessions_dir: &Path) -> Result<Session, SessionError> {
-    let path = session_path(name, sessions_dir);
-    if !path.exists() {
-        return Err(SessionError::NotFound(name.to_string()));
+    check_name(name)?;
+    match std::fs::read_to_string(session_path(name, sessions_dir)) {
+        Ok(content) => parse_session(&content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(SessionError::NotFound(name.to_string()))
+        }
+        Err(e) => Err(e.into()),
     }
-    parse_session(&std::fs::read_to_string(path)?)
 }
 
 /// Read the schema version *before* deserialising into `Session`.
@@ -323,8 +363,11 @@ pub fn load_session(name: &str, sessions_dir: &Path) -> Result<Session, SessionE
 /// into a serde error about an unexpected field, which tells the user
 /// nothing they can act on.
 pub fn parse_session(content: &str) -> Result<Session, SessionError> {
-    let value: serde_json::Value = serde_json::from_str(content)?;
+    migrated(serde_json::from_str(content)?)
+}
 
+/// [`parse_session`] for a document already read, as history has them.
+pub fn migrated(value: serde_json::Value) -> Result<Session, SessionError> {
     // Unreadable or absent means v1: every snapshot written before 0.2.0
     // carries no version at all.
     let found = value
@@ -401,6 +444,7 @@ pub fn list_sessions(sessions_dir: &Path) -> Result<Vec<SessionSummary>, Session
 }
 
 pub fn delete_session(name: &str, sessions_dir: &Path) -> Result<(), SessionError> {
+    check_name(name)?;
     let path = session_path(name, sessions_dir);
     if !path.exists() {
         return Err(SessionError::NotFound(name.to_string()));
@@ -410,7 +454,20 @@ pub fn delete_session(name: &str, sessions_dir: &Path) -> Result<(), SessionErro
 }
 
 pub fn session_exists(name: &str, sessions_dir: &Path) -> bool {
-    session_path(name, sessions_dir).exists()
+    check_name(name).is_ok() && session_path(name, sessions_dir).exists()
+}
+
+/// Kept by hyprwake: the default session as the previous login left it.
+pub const PREVIOUS: &str = "previous";
+
+/// Kept by hyprwake: the session a restore was started from, so it survives
+/// the save that follows. Restore it by name if the restore came back wrong.
+pub const PRERESTORE: &str = "prerestore";
+
+/// Whether hyprwake writes this session on its own account, so it is not one
+/// a person named.
+pub fn is_kept_automatically(name: &str) -> bool {
+    name == PREVIOUS || name == PRERESTORE || name.starts_with(AUTOSAVE_PREFIX)
 }
 
 // ── Autosave rotation ──────────────────────────────────────────────────────
@@ -459,12 +516,12 @@ pub fn parse_max_age(s: &str) -> Result<chrono::Duration, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod testing {
     use super::*;
-    use tempfile::TempDir;
 
-    fn client(class: &str) -> SessionClient {
+    pub fn client(class: &str) -> SessionClient {
         SessionClient {
+            address: String::new(),
             class: class.to_string(),
             initial_class: class.to_string(),
             title: String::new(),
@@ -488,11 +545,14 @@ mod tests {
         }
     }
 
-    fn session(name: &str, classes: &[&str]) -> Session {
+    pub fn session_with(name: &str, classes: &[&str]) -> Session {
         Session {
             name: name.to_string(),
             schema_version: SCHEMA_VERSION,
             created_by: env!("CARGO_PKG_VERSION").to_string(),
+            instance: None,
+            scope: vec![],
+            project: None,
             loaded_from: None,
             workspaces: vec![],
             created_at: Utc::now(),
@@ -501,6 +561,60 @@ mod tests {
             clients: classes.iter().map(|c| client(c)).collect(),
             browser_profiles: vec![],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::session_with as session;
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn a_name_that_leaves_the_directory_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        std::fs::write(dir.path().join("victim.json"), "{}").unwrap();
+        for name in [
+            "../victim",
+            "/etc/passwd",
+            "a/b",
+            "",
+            ".hidden",
+            "-f",
+            "a\nb",
+        ] {
+            assert!(
+                matches!(
+                    delete_session(name, &sessions),
+                    Err(SessionError::BadName(_))
+                ),
+                "{name:?}"
+            );
+            assert!(save_session(&session(name, &["foot"]), &sessions).is_err());
+        }
+        assert!(dir.path().join("victim.json").exists());
+        for name in [
+            "latest",
+            "client X",
+            "v1.2",
+            "проект",
+            "autosave-20261222T1200",
+        ] {
+            assert!(check_name(name).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_stored_session_is_readable_by_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        save_session(&session("latest", &["foot"]), &sessions).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&sessions), 0o700);
+        assert_eq!(mode(&session_path("latest", &sessions)), 0o600);
     }
 
     #[test]

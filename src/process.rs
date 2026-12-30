@@ -23,6 +23,23 @@ pub trait ProcessInfoProvider {
     /// for diagnosis; never used to decide anything.
     fn exe(&self, pid: i32) -> Option<PathBuf>;
 
+    /// A variable of the environment the process was started with.
+    fn env(&self, _pid: i32, _name: &str) -> Option<String> {
+        None
+    }
+    /// The Flatpak application the process belongs to.
+    fn flatpak_app(&self, _pid: i32) -> Option<String> {
+        None
+    }
+    /// Whether a program is there to be run.
+    fn can_run(&self, _program: &str) -> bool {
+        true
+    }
+    /// The command of the `.desktop` file for a window class.
+    fn desktop_command(&self, _class: &str) -> Option<Vec<String>> {
+        None
+    }
+
     /// The program a process is running, as `[tui] programs` names it: the
     /// kernel's name for it, or — for a script an interpreter runs, which the
     /// kernel names `node` or `python3` — the script's own name.
@@ -118,6 +135,39 @@ pub fn script_name(argv: &[String]) -> Option<(String, usize)> {
 pub struct RealProcessInfo;
 
 impl ProcessInfoProvider for RealProcessInfo {
+    fn env(&self, pid: i32, name: &str) -> Option<String> {
+        let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        raw.split(|b| *b == 0)
+            .filter_map(|v| std::str::from_utf8(v).ok()?.split_once('='))
+            .find(|(key, value)| *key == name && !value.is_empty())
+            .map(|(_, value)| value.to_string())
+    }
+
+    fn flatpak_app(&self, pid: i32) -> Option<String> {
+        let info = std::fs::read_to_string(format!("/proc/{pid}/root/.flatpak-info")).ok()?;
+        info.lines()
+            .skip_while(|l| l.trim() != "[Application]")
+            .find_map(|l| l.strip_prefix("name="))
+            .map(|name| name.trim().to_string())
+    }
+
+    fn can_run(&self, program: &str) -> bool {
+        which::which(program).is_ok()
+    }
+
+    fn desktop_command(&self, class: &str) -> Option<Vec<String>> {
+        let data = std::env::var("XDG_DATA_DIRS")
+            .ok()
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+        let dirs: Vec<PathBuf> = dirs::data_dir()
+            .into_iter()
+            .chain(data.split(':').map(PathBuf::from))
+            .map(|d| d.join("applications"))
+            .collect();
+        crate::packaging::desktop_command(class, &dirs)
+    }
+
     fn cmdline(&self, pid: i32) -> Option<Vec<String>> {
         let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
         let argv: Vec<String> = raw

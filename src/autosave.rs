@@ -7,9 +7,11 @@
 //! moves.
 
 use crate::config::Config;
+use crate::hooks::{self, Event};
 use crate::logging::log;
-use crate::save::{perform_save, SaveOutcome};
-use crate::session::{autosave_name_now, rotate_autosaves};
+use crate::save::{perform_save, write_guarded, SaveOptions, SaveOutcome};
+use crate::session::{autosave_name_now, list_autosave_sessions, load_session, rotate_autosaves};
+use chrono::{DateTime, Utc};
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -46,53 +48,91 @@ pub fn is_layout_event(line: &str) -> bool {
     LAYOUT_EVENTS.contains(&name)
 }
 
-/// Collapses a burst of events into a single save once things go quiet.
-pub struct Debouncer {
-    quiet_period: Duration,
-    pending_since: Option<Instant>,
+/// Decides when the watcher next has something to do.
+///
+/// Pure: time comes in as an argument. The watcher sleeps until
+/// [`next`](Self::next) or an event, whichever is first, so an idle desktop
+/// costs nothing.
+pub struct Schedule {
+    quiet: Duration,
+    recheck: Option<Duration>,
+    /// The last event not yet saved.
+    pending: Option<Instant>,
+    /// When the desktop last matched the snapshot, on the wall clock: up to
+    /// the first event since the last save that was accepted.
+    intact_until: Option<DateTime<Utc>>,
+    /// A refused save is tried again here: if the windows are still gone,
+    /// you closed them.
+    retry: Option<Instant>,
+    checked: Instant,
 }
 
-impl Debouncer {
-    pub fn new(quiet_period: Duration) -> Self {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Due {
+    /// The desktop changed and has settled.
+    Settled,
+    /// Nothing was announced, but a resize never is.
+    Recheck,
+}
+
+impl Schedule {
+    pub fn new(quiet: Duration, recheck: Duration, now: Instant) -> Self {
         Self {
-            quiet_period,
-            pending_since: None,
+            quiet,
+            recheck: (!recheck.is_zero()).then_some(recheck),
+            pending: None,
+            intact_until: None,
+            retry: None,
+            checked: now,
         }
     }
 
-    pub fn on_event(&mut self, now: Instant) {
-        self.pending_since = Some(now);
+    pub fn on_event(&mut self, now: Instant, wall: DateTime<Utc>) {
+        self.pending = Some(now);
+        self.intact_until.get_or_insert(wall);
     }
 
-    pub fn is_pending(&self) -> bool {
-        self.pending_since.is_some()
+    /// Look again shortly, without having learned anything.
+    pub fn postpone(&mut self, now: Instant) {
+        self.pending = Some(now);
     }
 
-    /// True once the quiet period has elapsed since the last event; the
-    /// pending state is consumed.
-    pub fn should_fire(&mut self, now: Instant) -> bool {
-        match self.pending_since {
-            Some(last) if now.duration_since(last) >= self.quiet_period => {
-                self.pending_since = None;
-                true
-            }
-            _ => false,
+    pub fn intact_until(&self) -> Option<DateTime<Utc>> {
+        self.intact_until
+    }
+
+    pub fn next(&self) -> Option<Instant> {
+        if let Some(last) = self.pending {
+            return Some(last + self.quiet);
         }
+        let recheck = self.recheck.map(|r| self.checked + r);
+        match (self.retry, recheck) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    pub fn due(&mut self, now: Instant) -> Option<Due> {
+        if self.next().is_none_or(|at| now < at) {
+            return None;
+        }
+        let settled = self.pending.take().is_some() || self.retry.is_some_and(|at| now >= at);
+        self.checked = now;
+        Some(if settled { Due::Settled } else { Due::Recheck })
+    }
+
+    /// The snapshot on disk now matches the desktop.
+    pub fn accepted(&mut self) {
+        self.intact_until = None;
+        self.retry = None;
+    }
+
+    pub fn refused(&mut self, now: Instant, window: Duration) {
+        self.retry = Some(now + window);
     }
 }
 
 // ── Run loops ──────────────────────────────────────────────────────────────
-
-pub(crate) fn event_socket_path() -> Option<PathBuf> {
-    let runtime = std::env::var("XDG_RUNTIME_DIR").ok()?;
-    let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
-    Some(
-        PathBuf::from(runtime)
-            .join("hypr")
-            .join(signature)
-            .join(".socket2.sock"),
-    )
-}
 
 /// Save whenever the layout settles. Runs until the compositor goes away.
 ///
@@ -118,62 +158,89 @@ pub fn watch(
         other => std::io::Error::new(std::io::ErrorKind::AddrInUse, other.to_string()),
     })?;
 
-    let path = event_socket_path().ok_or_else(|| {
+    let path = crate::hyprctl::socket_path(".socket2.sock").ok_or_else(|| {
         std::io::Error::other("HYPRLAND_INSTANCE_SIGNATURE is not set; is Hyprland running?")
     })?;
     let stream = UnixStream::connect(&path)?;
-    // The read timeout is what lets a quiet socket still tick the debouncer.
-    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     log(format!("watch: connected to {}", path.display()));
     // Announced only once the lock is held and the socket is open, so the
     // message is never a claim about a watcher that did not start.
     println!("Watching for layout changes; saving '{name}' when things settle.");
 
-    let mut debouncer = Debouncer::new(Duration::from_millis(config.general.debounce_ms));
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
     // Resizing a tiled window or moving a split emits no event at all, so
     // the layout recorded at the last save can go stale with nothing to say
     // so. A slow, quiet re-check catches it, writing only when the desktop
     // actually differs from what was saved.
-    let recheck = Duration::from_secs(config.general.recheck_secs);
-    let mut last_save = Instant::now();
+    let mut schedule = Schedule::new(
+        Duration::from_millis(config.general.debounce_ms),
+        Duration::from_secs(config.general.recheck_secs),
+        Instant::now(),
+    );
+    let mut reader = BufReader::new(stream);
+    // Bytes, not text: Hyprland cuts a long event short wherever that falls,
+    // which can be inside a character. And kept across a timeout, which can
+    // fall inside a line.
+    let mut line: Vec<u8> = Vec::new();
 
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => {
-                log("watch: event socket closed, saving once more and exiting");
-                save_now(name, sessions_dir, config);
-                return Ok(());
-            }
-            Ok(_) => {
-                if is_layout_event(line.trim_end()) {
-                    debouncer.on_event(Instant::now());
+        let wait = schedule
+            .next()
+            .map(|at| at.saturating_duration_since(Instant::now()));
+        if wait != Some(Duration::ZERO) {
+            // Zero would mean "no timeout" to the kernel, hence the floor.
+            reader
+                .get_ref()
+                .set_read_timeout(wait.map(|w| w.max(Duration::from_millis(1))))?;
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) => {
+                    log("watch: event socket closed, exiting");
+                    return Ok(());
                 }
+                Ok(_) => {
+                    let event = String::from_utf8_lossy(&line);
+                    if is_layout_event(event.trim_end()) {
+                        schedule.on_event(Instant::now(), Utc::now());
+                    }
+                    line.clear();
+                }
+                Err(e) if is_timeout(&e) => {}
+                Err(e) => return Err(e),
             }
-            Err(e) if is_timeout(&e) => {}
-            Err(e) => return Err(e),
         }
-        if debouncer.should_fire(Instant::now()) {
-            save_now(name, sessions_dir, config);
-            last_save = Instant::now();
-        } else if !recheck.is_zero() && !debouncer.is_pending() && last_save.elapsed() >= recheck {
-            recheck_now(name, sessions_dir, config);
-            last_save = Instant::now();
+        if let Some(due) = schedule.due(Instant::now()) {
+            tick(due, &mut schedule, name, sessions_dir, config);
         }
     }
 }
 
-/// Save only if the desktop differs from the snapshot on disk.
-fn recheck_now(name: &str, sessions_dir: &Path, config: &Config) {
-    let hyprctl = crate::hyprctl::RealHyprctl;
-    let process = crate::process::RealProcessInfo;
-    match crate::save::save_if_changed(name, sessions_dir, config, &hyprctl, &process) {
-        Ok(None) => {}
-        Ok(Some(SaveOutcome::Saved(n))) => log(format!("recheck: desktop changed, {n} windows")),
-        Ok(Some(_)) => {}
-        Err(e) => log(format!("recheck failed: {e}")),
+/// Save because something is due, and tell the schedule how it went.
+fn tick(due: Due, schedule: &mut Schedule, name: &str, sessions_dir: &Path, config: &Config) {
+    // A desktop being put back is not one to record. The end of the restore
+    // is noticed here rather than announced, so look again shortly.
+    if crate::runlock::unsettled(&crate::logging::state_dir()) {
+        schedule.postpone(Instant::now());
+        return;
+    }
+    let opts = SaveOptions {
+        only_if_changed: true,
+        intact_until: schedule.intact_until(),
+        ..Default::default()
+    };
+    match save_now(name, sessions_dir, config, &opts) {
+        Some(SaveOutcome::RefusedDrop { .. }) => schedule.refused(
+            Instant::now(),
+            Duration::from_secs(config.general.save_drop_window_secs.max(1) as u64),
+        ),
+        Some(SaveOutcome::Saved(n)) => {
+            if due == Due::Recheck {
+                log(format!("recheck: desktop changed, {n} windows"));
+            }
+            schedule.accepted();
+        }
+        Some(SaveOutcome::Unchanged(_)) => schedule.accepted(),
+        // Nothing open, or no compositor to ask: the desktop on disk is
+        // still the last whole one.
+        Some(SaveOutcome::RefusedEmpty { .. }) | None => {}
     }
 }
 
@@ -189,37 +256,88 @@ fn is_timeout(e: &std::io::Error) -> bool {
 pub fn poll_daemon(name: &str, sessions_dir: &Path, config: &Config) -> ! {
     let interval = Duration::from_secs(config.general.save_interval_secs.max(1));
     log(format!("daemon: saving '{name}' every {interval:?}"));
+    let mut intact_until = None;
     loop {
-        save_now(name, sessions_dir, config);
+        if !crate::runlock::unsettled(&crate::logging::state_dir()) {
+            let opts = SaveOptions {
+                only_if_changed: true,
+                intact_until,
+                ..Default::default()
+            };
+            if let Some(SaveOutcome::Saved(_) | SaveOutcome::Unchanged(_)) =
+                save_now(name, sessions_dir, config, &opts)
+            {
+                intact_until = Some(Utc::now());
+            }
+        }
         std::thread::sleep(interval);
     }
 }
 
-fn save_now(name: &str, sessions_dir: &Path, config: &Config) {
+/// Save, or log why not. The outcome is `None` when there was none.
+fn save_now(
+    name: &str,
+    sessions_dir: &Path,
+    config: &Config,
+    opts: &SaveOptions,
+) -> Option<SaveOutcome> {
     let hyprctl = crate::hyprctl::RealHyprctl;
     let process = crate::process::RealProcessInfo;
-    match perform_save(name, sessions_dir, config, &hyprctl, &process, false) {
-        Ok(SaveOutcome::Saved(n)) => log(format!("autosave: {n} windows")),
-        Ok(SaveOutcome::RefusedEmpty { kept }) => {
-            log(format!("autosave: kept previous session ({kept} windows)"))
+    let vars = [("SESSION", name)];
+    if hooks::run(&config.hooks, Event::PreSave, &vars).is_err() {
+        return None;
+    }
+    match perform_save(name, sessions_dir, config, &hyprctl, &process, opts) {
+        Ok(outcome) => {
+            if matches!(outcome, SaveOutcome::Saved(_)) {
+                let _ = hooks::run(&config.hooks, Event::PostSave, &vars);
+            }
+            Some(outcome)
         }
-        Ok(SaveOutcome::RefusedDrop { kept, captured }) => log(format!(
-            "autosave: kept previous session ({kept} windows); only {captured} were left"
-        )),
-        Err(e) => log(format!("autosave failed: {e}")),
+        Err(e) => {
+            log(format!("autosave failed: {e}"));
+            None
+        }
     }
 }
 
 /// One timestamped snapshot plus rotation, for the systemd timer.
+///
+/// Every autosave has a name of its own, so it is judged against the newest
+/// one before it: a timer that fires during a logout must not leave an empty
+/// snapshot as the newest, which is the one a restore falls back on.
 pub fn run_once(sessions_dir: &Path, config: &Config) -> Result<(usize, usize), String> {
     let hyprctl = crate::hyprctl::RealHyprctl;
     let process = crate::process::RealProcessInfo;
-    let name = autosave_name_now();
-    let outcome = perform_save(&name, sessions_dir, config, &hyprctl, &process, false)
+    let session = crate::capture::capture_session(&autosave_name_now(), &hyprctl, &process, config)
         .map_err(|e| e.to_string())?;
+    store_autosave(session, sessions_dir, config)
+}
+
+fn store_autosave(
+    session: crate::session::Session,
+    sessions_dir: &Path,
+    config: &Config,
+) -> Result<(usize, usize), String> {
+    if session.clients.is_empty() {
+        log("autosave skipped: nothing is open");
+        return Ok((0, 0));
+    }
+    let newest = list_autosave_sessions(sessions_dir)
+        .map_err(|e| e.to_string())?
+        .first()
+        .and_then(|s| load_session(&s.name, sessions_dir).ok());
+    let outcome = write_guarded(
+        session,
+        newest,
+        sessions_dir,
+        config,
+        &SaveOptions::default(),
+    )
+    .map_err(|e| e.to_string())?;
     let saved = match outcome {
-        SaveOutcome::Saved(n) => n,
-        SaveOutcome::RefusedEmpty { kept } | SaveOutcome::RefusedDrop { kept, .. } => kept,
+        SaveOutcome::Saved(n) | SaveOutcome::Unchanged(n) => n,
+        SaveOutcome::RefusedEmpty { .. } | SaveOutcome::RefusedDrop { .. } => 0,
     };
     let pruned = rotate_autosaves(sessions_dir, config.general.autosave_retain)
         .map_err(|e| e.to_string())?;
@@ -227,13 +345,6 @@ pub fn run_once(sessions_dir: &Path, config: &Config) -> Result<(usize, usize), 
 }
 
 // ── systemd timer ──────────────────────────────────────────────────────────
-
-pub fn systemd_user_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("~/.config"))
-        .join("systemd")
-        .join("user")
-}
 
 fn binary_path() -> String {
     which::which("hyprwake")
@@ -342,35 +453,69 @@ mod tests {
         assert!(!is_layout_event("openwindowextra>>0x1"));
     }
 
-    #[test]
-    fn debouncer_waits_for_quiet() {
-        let mut d = Debouncer::new(Duration::from_millis(100));
-        let t0 = Instant::now();
-        d.on_event(t0);
-        assert!(!d.should_fire(t0 + Duration::from_millis(50)));
-        assert!(d.should_fire(t0 + Duration::from_millis(100)));
-    }
+    const MS: fn(u64) -> Duration = Duration::from_millis;
 
     #[test]
-    fn a_burst_of_events_produces_one_save() {
-        let mut d = Debouncer::new(Duration::from_millis(100));
+    fn a_save_waits_for_quiet_and_a_burst_makes_one() {
         let t0 = Instant::now();
+        let mut s = Schedule::new(MS(100), Duration::ZERO, t0);
+        assert_eq!(s.next(), None, "an idle watcher sleeps until an event");
         for offset in [0, 40, 80] {
-            d.on_event(t0 + Duration::from_millis(offset));
-            assert!(!d.should_fire(t0 + Duration::from_millis(offset + 10)));
+            s.on_event(t0 + MS(offset), Utc::now());
+            assert_eq!(s.due(t0 + MS(offset + 10)), None);
         }
-        assert!(d.should_fire(t0 + Duration::from_millis(200)));
-        assert!(
-            !d.should_fire(t0 + Duration::from_millis(400)),
-            "firing must consume the pending state"
-        );
+        assert_eq!(s.next(), Some(t0 + MS(180)));
+        assert_eq!(s.due(t0 + MS(180)), Some(Due::Settled));
+        assert_eq!(s.due(t0 + MS(400)), None, "firing consumes the burst");
     }
 
     #[test]
-    fn nothing_fires_without_events() {
-        let mut d = Debouncer::new(Duration::from_millis(10));
-        assert!(!d.is_pending());
-        assert!(!d.should_fire(Instant::now()));
+    fn a_recheck_comes_round_only_when_nothing_else_did() {
+        let t0 = Instant::now();
+        let mut s = Schedule::new(MS(10), MS(1000), t0);
+        assert_eq!(s.next(), Some(t0 + MS(1000)));
+        s.on_event(t0 + MS(900), Utc::now());
+        assert_eq!(s.due(t0 + MS(910)), Some(Due::Settled));
+        assert_eq!(s.next(), Some(t0 + MS(1910)));
+        assert_eq!(s.due(t0 + MS(1910)), Some(Due::Recheck));
+    }
+
+    #[test]
+    fn a_refused_save_remembers_when_the_desktop_was_whole_and_is_retried() {
+        let t0 = Instant::now();
+        let whole = Utc::now();
+        let mut s = Schedule::new(MS(10), Duration::ZERO, t0);
+        s.on_event(t0, whole);
+        s.on_event(t0 + MS(5), whole + chrono::Duration::seconds(9));
+        assert_eq!(s.due(t0 + MS(15)), Some(Due::Settled));
+        assert_eq!(s.intact_until(), Some(whole), "the first of the burst");
+        s.refused(t0 + MS(15), MS(500));
+        s.on_event(t0 + MS(100), whole + chrono::Duration::seconds(30));
+        assert_eq!(s.intact_until(), Some(whole), "still not accepted since");
+        assert_eq!(s.due(t0 + MS(110)), Some(Due::Settled));
+        s.refused(t0 + MS(110), MS(500));
+        assert_eq!(s.due(t0 + MS(610)), Some(Due::Settled), "the retry");
+        s.accepted();
+        assert_eq!((s.next(), s.intact_until()), (None, None));
+    }
+
+    /// Autosaves are named by the minute, so the guard that compares a save
+    /// with the one it replaces used to find nothing to compare with.
+    #[test]
+    fn an_autosave_during_a_logout_does_not_become_the_newest() {
+        use crate::session::testing::session_with;
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let store = |stamp: &str, classes: &[&str]| {
+            let name = format!("autosave-20261222T{stamp}");
+            store_autosave(session_with(&name, classes), dir.path(), &config).unwrap()
+        };
+        assert_eq!(store("120000", &["a", "b", "c", "d"]).0, 4);
+        assert_eq!(store("120001", &[]).0, 0);
+        assert_eq!(store("120002", &["a"]).0, 0);
+        let kept = list_autosave_sessions(dir.path()).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].client_count, 4);
     }
 
     #[test]

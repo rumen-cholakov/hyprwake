@@ -25,12 +25,6 @@ pub fn hooks_dir() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("omarchy").join("hooks"))
 }
 
-fn binary() -> String {
-    which::which("hyprwake")
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "hyprwake".to_string())
-}
-
 pub fn restore_hook_body(binary: &str, max_age: &str) -> String {
     format!(
         "#!/bin/bash\n\
@@ -70,7 +64,7 @@ pub struct Installed {
 }
 
 pub fn install(hooks: &Path, max_age: &str) -> std::io::Result<Installed> {
-    let bin = binary();
+    let bin = crate::systemd::binary();
     let files = [
         (
             "post-boot.d",
@@ -126,7 +120,7 @@ fn set_executable(path: &Path) -> std::io::Result<()> {
 
 /// What to add to a plain Hyprland setup that has no hook system.
 pub fn autostart_snippet(max_age: &str) -> String {
-    let bin = binary();
+    let bin = crate::systemd::binary();
     format!(
         "-- ~/.config/hypr/autostart.lua\n\
          hl.on(\"hyprland.start\", function()\n\

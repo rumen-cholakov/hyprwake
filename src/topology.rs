@@ -73,10 +73,8 @@ impl<'a> Placement<'a> {
     /// connector, still attached — so a move nobody expected explains itself.
     pub fn reason(&self, saved: &str) -> Option<String> {
         match self {
-            Placement::Found {
-                how: MonitorMatch::Name,
-                live,
-            } if live.name == saved => None,
+            // Where it always was: nothing to explain, however it was found.
+            Placement::Found { live, .. } if live.name == saved => None,
             Placement::Found { live, how } => Some(format!(
                 "{saved} is now {}, recognised by {}",
                 live.name,

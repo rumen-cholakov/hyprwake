@@ -1,0 +1,17 @@
+# Validated against tmux 3.7c. Its server does not outlive a reboot, so
+# replaying `tmux attach -t work` would fail and close the terminal. This asks
+# the server which session the client was on and comes back attaching to it,
+# or creating it where nothing (tmux-resurrect) brought it back.
+[adapter]
+name = "tmux"
+version = 1
+description = "Reattach each terminal to its tmux session, creating it if it is gone"
+
+[tui]
+programs = ["tmux: client"]
+
+[tui.resume."tmux: client"]
+id_command = ["sh", "-c", "tmux list-clients -F '#{client_pid} #{session_name}' | awk -v p=\"$1\" '$1 == p { print $2; exit }'", "sh", "{pid}"]
+args = ["new-session", "-A", "-s", "{id}"]
+fallback = ["new-session"]
+keep_flags = ["-S", "-L", "-f"]

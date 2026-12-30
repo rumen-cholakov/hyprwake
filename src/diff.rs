@@ -40,6 +40,33 @@ pub struct WindowMove {
     pub count: usize,
 }
 
+/// A session standing in for the desktop, to compare two of them.
+pub fn as_desktop(session: &Session) -> Vec<HyprClient> {
+    session
+        .clients
+        .iter()
+        .map(|c| HyprClient {
+            address: c.address.clone(),
+            class: c.class.clone(),
+            initial_class: c.initial_class.clone(),
+            title: c.title.clone(),
+            initial_title: c.identity.initial_title.clone().unwrap_or_default(),
+            workspace: c.workspace.clone(),
+            monitor: 0,
+            at: c.at,
+            size: c.size,
+            floating: c.floating,
+            pinned: c.pinned,
+            fullscreen: c.fullscreen,
+            focus_history_id: c.focus_history_id,
+            // Any real one: 0 means a window without a process.
+            pid: 1,
+            mapped: true,
+            grouped: vec![],
+        })
+        .collect()
+}
+
 /// Pair saved and live windows the way restore does, then report what is
 /// left over. Output is counts by class and workspace only: titles take part
 /// in pairing, as they do in restore, but never appear in the result, and
@@ -181,6 +208,7 @@ mod tests {
 
     fn session_client(class: &str, workspace: i32) -> SessionClient {
         SessionClient {
+            address: String::new(),
             class: class.to_string(),
             initial_class: class.to_string(),
             title: "private title".to_string(),
@@ -230,6 +258,9 @@ mod tests {
         let saved = Session {
             schema_version: crate::session::SCHEMA_VERSION,
             created_by: env!("CARGO_PKG_VERSION").to_string(),
+            instance: None,
+            scope: vec![],
+            project: None,
             loaded_from: None,
             workspaces: vec![],
             name: "latest".to_string(),
@@ -269,6 +300,9 @@ mod tests {
         Session {
             schema_version: crate::session::SCHEMA_VERSION,
             created_by: String::new(),
+            instance: None,
+            scope: vec![],
+            project: None,
             loaded_from: None,
             workspaces: vec![],
             name: "latest".to_string(),

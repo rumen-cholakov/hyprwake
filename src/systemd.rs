@@ -31,6 +31,22 @@ pub fn user(args: &[&str]) -> bool {
     }
 }
 
+/// Where a user's own units live.
+pub fn user_dir() -> std::path::PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("~/.config"))
+        .join("systemd")
+        .join("user")
+}
+
+/// The hyprwake a unit or a hook should run: the installed one, by its full
+/// path, since neither has your PATH.
+pub fn binary() -> String {
+    which::which("hyprwake")
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "hyprwake".to_string())
+}
+
 #[cfg(test)]
 thread_local! {
     static CALLS: std::cell::RefCell<Vec<Vec<String>>> = const { std::cell::RefCell::new(Vec::new()) };

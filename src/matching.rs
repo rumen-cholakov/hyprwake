@@ -225,6 +225,7 @@ mod tests {
 
     fn saved(class: &str, ws: i32, title: &str) -> SessionClient {
         SessionClient {
+            address: String::new(),
             class: class.to_string(),
             initial_class: class.to_string(),
             title: title.to_string(),

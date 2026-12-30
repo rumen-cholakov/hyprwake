@@ -32,6 +32,75 @@ pub struct Config {
     pub monitors: MonitorConfig,
     #[serde(default)]
     pub restore: RestoreConfig,
+    #[serde(default)]
+    pub history: HistoryConfig,
+    #[serde(default)]
+    pub hooks: HookConfig,
+    #[serde(default)]
+    pub adapters: AdapterConfig,
+}
+
+/// Which adapters are on; see [`crate::adapters`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AdapterConfig {
+    /// Ones that come with hyprwake, by name.
+    #[serde(default)]
+    pub enable: Vec<String>,
+    /// Ones not to use, although their file is there.
+    #[serde(default)]
+    pub disable: Vec<String>,
+}
+
+/// Shell commands run around saves and restores; see [`crate::hooks`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HookConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_save: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_save: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_restore: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_restore: Option<String>,
+    /// How long one may take before it is stopped and counts as failed.
+    #[serde(default = "default_hook_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_hook_timeout() -> u64 {
+    10
+}
+
+impl Default for HookConfig {
+    fn default() -> Self {
+        HookConfig {
+            pre_save: None,
+            post_save: None,
+            pre_restore: None,
+            post_restore: None,
+            timeout_secs: default_hook_timeout(),
+        }
+    }
+}
+
+/// How much of the past `restore --at` and `undo` can reach.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistoryConfig {
+    /// Days of changes kept. 0 records none.
+    #[serde(default = "default_history_days")]
+    pub days: u32,
+}
+
+fn default_history_days() -> u32 {
+    14
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        HistoryConfig {
+            days: default_history_days(),
+        }
+    }
 }
 
 /// How a restore rebuilds each workspace's tiling.
@@ -45,6 +114,9 @@ pub struct RestoreConfig {
     pub layout_min_confidence: f32,
     #[serde(default)]
     pub groups: GroupMode,
+    /// One desktop notification saying how an unattended restore went.
+    #[serde(default = "default_true")]
+    pub notify: bool,
 }
 
 /// What a restore does with windows that were tabbed together in a group.
@@ -66,12 +138,17 @@ impl Default for RestoreConfig {
             layout: LayoutMode::default(),
             layout_min_confidence: default_layout_min_confidence(),
             groups: GroupMode::default(),
+            notify: true,
         }
     }
 }
 
 fn default_recheck_secs() -> u64 {
     300
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_layout_min_confidence() -> f32 {
@@ -222,6 +299,10 @@ pub struct TuiConfig {
     pub programs: Vec<String>,
     #[serde(default = "default_shells")]
     pub shells: Vec<String>,
+    /// Programs asked about before they are run again; see
+    /// [`crate::confirm`].
+    #[serde(default)]
+    pub confirm: Vec<String>,
     /// Programs that can reopen the session they were in, keyed by program
     /// name.
     #[serde(default = "default_resume_rules")]
@@ -334,7 +415,7 @@ fn default_sweep_timeout() -> u64 {
     20
 }
 fn default_sweep_poll() -> u64 {
-    1000
+    100
 }
 fn default_tiled_map_timeout() -> u64 {
     10_000
@@ -603,6 +684,9 @@ impl Default for Config {
             providers: BTreeMap::new(),
             monitors: MonitorConfig::default(),
             restore: RestoreConfig::default(),
+            history: HistoryConfig::default(),
+            hooks: HookConfig::default(),
+            adapters: AdapterConfig::default(),
         }
     }
 }
@@ -638,6 +722,7 @@ impl Default for TuiConfig {
     fn default() -> Self {
         Self {
             programs: default_tui_programs(),
+            confirm: vec![],
             shells: default_shells(),
             resume: default_resume_rules(),
         }
@@ -714,26 +799,72 @@ pub fn sessions_dir() -> PathBuf {
 /// without explanation.
 pub fn load_config() -> Config {
     let path = config_path();
-    if !path.exists() {
-        return Config::default();
-    }
-    match std::fs::read_to_string(&path) {
-        Ok(content) => match toml::from_str(&content) {
-            Ok(config) => config,
-            Err(e) => {
+    match read_config(&path) {
+        Ok((config, unknown)) => {
+            for key in unknown {
                 eprintln!(
-                    "hyprwake: {} is invalid, using defaults: {e}",
+                    "hyprwake: {}: '{key}' is not a setting; ignored",
                     path.display()
                 );
-                crate::logging::log(format!("config invalid, using defaults: {e}"));
-                Config::default()
             }
-        },
+            config
+        }
         Err(e) => {
-            eprintln!("hyprwake: cannot read {}: {e}", path.display());
+            eprintln!("hyprwake: {}: {e}; using defaults", path.display());
+            crate::logging::log(format!("config unusable, using defaults: {e}"));
             Config::default()
         }
     }
+}
+
+/// The config at `path`, and the settings in it that mean nothing. No file
+/// is the default config.
+pub fn read_config(path: &std::path::Path) -> Result<(Config, Vec<String>), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("cannot be read: {e}")),
+    };
+    let invalid = |e| format!("is invalid: {e}");
+    let mut config: Config = toml::from_str(&text).map_err(invalid)?;
+    let unknown = unknown_keys(&text, &config);
+    let adapters = crate::adapters::find(&crate::adapters::dir(path));
+    for problem in &adapters.problems {
+        crate::logging::log(format!("adapters: {problem}"));
+    }
+    adapters.apply(&mut config, &toml::from_str(&text).map_err(invalid)?);
+    Ok((config, unknown))
+}
+
+/// Settings that were given but not taken: what was read, written out again,
+/// does not have them. Nearly always a typo, which would otherwise silently
+/// mean the default.
+fn unknown_keys(text: &str, config: &Config) -> Vec<String> {
+    let (Ok(given), Ok(taken)) = (
+        toml::from_str::<toml::Value>(text),
+        toml::Value::try_from(config),
+    ) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    fn walk(given: &toml::Value, taken: &toml::Value, path: &str, out: &mut Vec<String>) {
+        let (Some(given), Some(taken)) = (given.as_table(), taken.as_table()) else {
+            return;
+        };
+        for (key, value) in given {
+            let path = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            match taken.get(key) {
+                Some(t) => walk(value, t, &path, out),
+                None => out.push(path),
+            }
+        }
+    }
+    walk(&given, &taken, "", &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -1101,5 +1232,26 @@ profile_workspaces = { "Default" = "2", "Profile 1" = "6" }
         let b = c.browsers.get("google-chrome").unwrap();
         assert_eq!(b.profile_workspaces.get("Profile 1").unwrap(), "6");
         assert_eq!(b.default_workspace.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn a_misspelt_setting_is_named_and_a_known_one_is_not() {
+        let unknown = |text: &str| unknown_keys(text, &toml::from_str(text).unwrap());
+        assert_eq!(
+            unknown("[general]\ndebounce = 5\ndebounce_ms = 5\n[restroe]\nlayout = 1\n"),
+            ["general.debounce", "restroe"]
+        );
+        let everything = "[general]\nrecheck_secs = 0\n[launch]\nuse_uwsm = false\n\
+             [restore]\nlayout = \"best-effort\"\ngroups = \"regroup\"\nnotify = false\n\
+             [monitors]\nmissing = \"remap\"\n[monitors.remap]\n\"DP-1\" = \"DP-2\"\n\
+             [filters]\nignore_classes = [\"x\"]\n[history]\ndays = 3\n\
+             [hooks]\npre_save = \"true\"\n\
+             [apps.code]\nbinary = \"code\"\n\
+             [providers.wezterm]\nkind = \"terminal\"\nclasses = [\"w\"]\n\
+             binary = \"wezterm\"\ncwd_flag = \"--cwd\"\n\
+             [providers.chrome]\nkind = \"chromium\"\nclasses = [\"c\"]\nbinary = \"c\"\n\
+             local_state = \"c\"\nprofile_workspaces = { Default = \"2\" }\n\
+             [tui.resume.claude]\nfd_glob = \"x\"\nargs = [\"--resume\", \"{id}\"]\n";
+        assert_eq!(unknown(everything), Vec::<String>::new());
     }
 }

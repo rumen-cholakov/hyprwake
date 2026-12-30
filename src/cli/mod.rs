@@ -1,0 +1,234 @@
+//! The command line: what is typed, and what is said back.
+
+mod providers;
+mod restore;
+mod save;
+mod sessions;
+mod setup;
+mod status;
+
+use clap::{CommandFactory, Parser, Subcommand};
+use hyprwake::config::{load_config, sessions_dir, Config};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(
+    name = "hyprwake",
+    version,
+    about = "Save and restore Hyprland sessions",
+    long_about = "Save and restore Hyprland sessions: which windows were open, on which \
+                  workspace, which directory each terminal was in and what it was running."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+
+    /// Show per-window detail
+    #[arg(short, long, global = true)]
+    verbose: bool,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Snapshot the current session, or some of its workspaces
+    Save(save::SaveArgs),
+    /// Reopen a saved session
+    Restore(restore::RestoreArgs),
+    /// Reopen what was closed in the last few minutes
+    Undo(restore::UndoArgs),
+    /// Open a context, beside whatever else is open
+    Open(restore::OpenArgs),
+    /// Save a context and close its windows
+    Close(restore::CloseArgs),
+    /// Close the open context and open another
+    Switch(restore::OpenArgs),
+    /// Choose a session from a menu and open what is missing of it
+    Pick {
+        /// A command that reads lines and prints the one chosen
+        #[arg(long)]
+        menu: Option<String>,
+    },
+    /// List saved sessions
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// The desktops a session went through, to go back to
+    History {
+        name: Option<String>,
+        /// How many to show
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare a saved session with the current desktop
+    Diff {
+        name: Option<String>,
+        /// Compare it as it was at a time: 17:00, "yesterday 17:00", 2h
+        #[arg(long, value_name = "TIME")]
+        at: Option<String>,
+        /// … with how it was at another, instead of the current desktop
+        #[arg(long, value_name = "TIME", requires = "at")]
+        with: Option<String>,
+    },
+    /// Edit a saved session in $EDITOR
+    Edit { name: Option<String> },
+    /// Delete a saved session
+    Delete { name: String },
+    /// Show or create the config file
+    Config {
+        /// Write a config seeded from this machine
+        #[arg(long)]
+        init: bool,
+        /// Overwrite an existing config
+        #[arg(long)]
+        force: bool,
+    },
+    /// Save whenever the window layout settles (event-driven)
+    Watch {
+        name: Option<String>,
+        /// Stop a watcher that is already running and take over
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Save on a fixed interval
+    Daemon { name: Option<String> },
+    /// Timestamped snapshots on a systemd timer
+    Autosave {
+        /// Snapshot now and rotate old autosaves
+        #[arg(long)]
+        now: bool,
+        #[arg(long)]
+        install: bool,
+        #[arg(long)]
+        uninstall: bool,
+    },
+    /// Wire restore and autosave into the desktop
+    Install {
+        /// Age beyond which a session is not restored at boot
+        #[arg(long, default_value = "7d")]
+        max_age: String,
+    },
+    /// Remove the desktop wiring
+    Uninstall,
+    /// Show whether automatic session restoration is ready
+    Status {
+        #[arg(long)]
+        json: bool,
+        /// One line for a Waybar custom module
+        #[arg(long, conflicts_with = "json")]
+        waybar: bool,
+    },
+    /// Write a sanitized diagnostic report for a support request
+    SupportBundle {
+        /// Destination path; defaults to a timestamped file in this directory
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
+    /// Show which provider handles each window class, and why
+    Providers {
+        /// Explain how this one window class resolves
+        class: Option<String>,
+    },
+    /// Show which adapters there are, and which are on
+    Adapters,
+    /// Ask before running a command; what a restored terminal shows
+    #[command(hide = true)]
+    Confirm {
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Check what would be saved and restored right now
+    Doctor {
+        /// Emit checks as JSON for scripts and compatibility reports
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a completion script for your shell
+    Completions { shell: clap_complete::Shell },
+}
+
+pub fn run() -> ExitCode {
+    let cli = Cli::parse();
+    let verbose = cli.verbose;
+    // Needs no config, and must not mix a complaint about one into a script.
+    if let Commands::Completions { shell } = cli.command {
+        clap_complete::generate(
+            shell,
+            &mut Cli::command(),
+            "hyprwake",
+            &mut std::io::stdout(),
+        );
+        return ExitCode::SUCCESS;
+    }
+    if let Commands::Confirm { command } = &cli.command {
+        return fail(hyprwake::confirm::run(command));
+    }
+    let config = load_config();
+    let config = &config;
+    let dir = sessions_dir();
+    let dir = dir.as_path();
+
+    match cli.command {
+        Commands::Save(args) => save::save(args, config, dir, verbose),
+        Commands::Restore(args) => restore::restore(args, config, dir, verbose),
+        Commands::Undo(args) => restore::undo(args, config, dir, verbose),
+        Commands::Open(args) => restore::open(args, config, dir, verbose),
+        Commands::Close(args) => restore::close(args, config, dir),
+        Commands::Switch(args) => restore::switch(args, config, dir, verbose),
+        Commands::Pick { menu } => restore::pick(menu, config, dir, verbose),
+        Commands::List { json } => sessions::list(dir, json, verbose),
+        Commands::History { name, limit, json } => {
+            sessions::history(name, limit, json, config, dir)
+        }
+        Commands::Diff { name, at, with } => sessions::diff(name, at, with, config, dir),
+        Commands::Edit { name } => sessions::edit(name, config, dir),
+        Commands::Delete { name } => sessions::delete(&name, dir, config),
+        Commands::Config { init, force } => setup::config(init, force, config),
+        Commands::Watch { name, replace } => save::watch(name, replace, config, dir),
+        Commands::Daemon { name } => save::daemon(name, config, dir),
+        Commands::Autosave {
+            now,
+            install,
+            uninstall,
+        } => setup::autosave_timer(now, install, uninstall, config, dir),
+        Commands::Install { max_age } => setup::install(&max_age),
+        Commands::Uninstall => setup::uninstall(),
+        Commands::Status { json, waybar } => status::status(config, dir, json, waybar),
+        Commands::SupportBundle { output } => status::bundle(output, config, dir),
+        Commands::Providers { class } => providers::show(class, config),
+        Commands::Doctor { json } => status::doctor(config, dir, json),
+        Commands::Adapters => providers::adapters(config),
+        Commands::Confirm { .. } | Commands::Completions { .. } => unreachable!("handled above"),
+    }
+}
+
+fn session_name(explicit: Option<String>, config: &Config) -> String {
+    explicit.unwrap_or_else(|| config.general.default_session.clone())
+}
+
+fn home() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn fail(why: impl std::fmt::Display) -> ExitCode {
+    eprintln!("hyprwake: {why}");
+    ExitCode::FAILURE
+}
+
+fn print_json(value: &impl serde::Serialize, pretty: bool) -> ExitCode {
+    let text = if pretty {
+        serde_json::to_string_pretty(value)
+    } else {
+        serde_json::to_string(value)
+    };
+    match text {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(format!("could not write that as JSON: {e}")),
+    }
+}

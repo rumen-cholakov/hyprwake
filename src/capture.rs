@@ -78,6 +78,7 @@ pub fn capture_session(
             first_of_process && resolution.spawn && !profile_driven.contains(raw.class.as_str());
 
         clients.push(SessionClient {
+            address: raw.address.clone(),
             class: raw.class.clone(),
             initial_class: raw.initial_class.clone(),
             title: raw.title.clone(),
@@ -138,6 +139,9 @@ pub fn capture_session(
     Ok(Session {
         schema_version: session::SCHEMA_VERSION,
         created_by: env!("CARGO_PKG_VERSION").to_string(),
+        instance: hyprctl.instance(),
+        scope: vec![],
+        project: None,
         loaded_from: None,
         name: name.to_string(),
         created_at: Utc::now(),
@@ -255,15 +259,30 @@ fn group_indices(clients: &[HyprClient]) -> HashMap<String, u32> {
     out
 }
 
-/// The argv that recreates this window's process, or `None` when there is
-/// nothing usable to replay.
-pub fn relaunch_argv(
-    client: &HyprClient,
-    process: &dyn ProcessInfoProvider,
-    config: &Config,
-) -> Option<Vec<String>> {
-    let providers = ProviderSet::from_config(config);
-    launch_argv(client, process, config, &providers.resolve(&client.class)).map(|l| l.argv)
+/// What each window would be launched with, for looking rather than saving.
+pub struct Launches<'a> {
+    config: &'a Config,
+    providers: ProviderSet,
+}
+
+impl<'a> Launches<'a> {
+    pub fn new(config: &'a Config) -> Self {
+        Self {
+            config,
+            providers: ProviderSet::from_config(config),
+        }
+    }
+
+    pub fn argv(
+        &self,
+        client: &HyprClient,
+        process: &dyn ProcessInfoProvider,
+    ) -> Option<Vec<String>> {
+        let resolution = self.providers.resolve(&client.class);
+        launch_argv(client, process, self.config, &resolution)
+            .map(|l| l.argv)
+            .filter(|argv| !argv.is_empty())
+    }
 }
 
 /// What capture records about how to bring a window back.
@@ -371,6 +390,20 @@ fn terminal_argv(
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or(home);
         argv = with_resume_args(argv, tui, &cwd, process, config);
+        if process
+            .program(tui)
+            .is_some_and(|p| config.tui.confirm.contains(&p))
+        {
+            argv = crate::confirm::asking(argv);
+        }
+        return Some(term.build_argv(&cwd, Some(&argv)));
+    }
+    // One restored before and not answered yet is still that terminal.
+    if let Some((asking, argv)) = crate::confirm::waiting(client.pid, process) {
+        let cwd = process
+            .cwd(asking)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or(home);
         return Some(term.build_argv(&cwd, Some(&argv)));
     }
 
@@ -389,7 +422,8 @@ fn replayed_argv(
     process: &dyn ProcessInfoProvider,
     command: &CommandConfig,
 ) -> Option<Vec<String>> {
-    let mut argv = split_blob_cmdline(process.cmdline(client.pid)?);
+    let own = process.cmdline(client.pid).map(split_blob_cmdline);
+    let mut argv = crate::packaging::runnable(own, client.pid, &client.class, process)?;
     apply_overrides(&mut argv, command);
     if argv.is_empty() {
         return None;
@@ -573,6 +607,14 @@ fn home_dir() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn relaunch_argv(
+        client: &HyprClient,
+        process: &dyn ProcessInfoProvider,
+        config: &Config,
+    ) -> Option<Vec<String>> {
+        Launches::new(config).argv(client, process)
+    }
     use crate::config::AppConfig;
     use crate::hyprctl::mock::MockHyprctl;
     use crate::process::mock::MockProcessInfo;

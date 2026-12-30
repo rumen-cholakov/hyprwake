@@ -2,7 +2,7 @@
 //!
 //! [`plan`] is pure: it reads the saved session and a snapshot of the live
 //! desktop and returns the steps, with no compositor and no clock. [`render`]
-//! turns a plan into the dry-run text, and `restore::execute` carries one out,
+//! turns a plan into the dry-run text, and `restore::Executor` carries one out,
 //! owning every dispatch, sleep and poll. Dry-run and live restore walk the
 //! same description, so a new kind of step — layout replay — extends the plan
 //! instead of forking restore a third time.
@@ -12,16 +12,17 @@
 //! saved windows it expects; the executor pairs whatever arrives.
 
 use crate::browsers::profile_argv;
+use crate::compositor::Action;
+pub use crate::compositor::Geometry;
 use crate::config::Config;
 use crate::config::MissingMonitor;
 use crate::config::{GroupMode, LayoutMode};
-use crate::hyprctl::{HyprClient, HyprMonitor};
+use crate::hyprctl::{focus_unknown, toggle_group_unknown, HyprClient, HyprMonitor};
 use crate::layout::{self, ReplayOp};
-use crate::lua::{lua_long_str, lua_str};
 use crate::matching;
 use crate::provider::ProviderSet;
 use crate::restore::{
-    exec_call, grouped_sets, launch_command, workspace_monitors, workspace_move_call,
+    grouped_sets, launch, launch_command, needs_placement, placement, workspace_monitors,
     RestoreOptions, RestoreReport,
 };
 use crate::session::{LayoutNode, Session, SessionClient, Workspace};
@@ -51,6 +52,14 @@ pub enum Step {
         class: String,
         address: String,
     },
+    /// `--layout-only`: put the open window at `address` where this saved
+    /// one was.
+    Place {
+        client: usize,
+        class: String,
+        address: String,
+        calls: Vec<Action>,
+    },
     /// Launch a saved window's program, with rules that place it as it maps.
     Spawn {
         client: usize,
@@ -63,7 +72,7 @@ pub enum Step {
         /// Wait for the previous tiled window on this workspace to map first.
         wait_for_previous: bool,
         command: String,
-        call: String,
+        call: Action,
     },
     /// A workspace whose saved split tree is rebuilt, split by split, before
     /// anything else is launched onto it.
@@ -80,7 +89,7 @@ pub enum Step {
         class: String,
         workspace: String,
         command: String,
-        call: String,
+        call: Action,
     },
     /// Focus a window of a tree being rebuilt, then send the layout `call`.
     LayoutMessage {
@@ -88,18 +97,27 @@ pub enum Step {
         focus: usize,
         class: String,
         message: String,
-        call: String,
+        call: Action,
     },
     /// A saved tree that is not rebuilt, and why. Its windows are launched in
     /// reading order instead.
     LayoutSkipped { workspace: String, reason: String },
+    /// Rebuild a saved tree out of windows that are open by now, whoever
+    /// opened them: all but the first are taken off the workspace and moved
+    /// back in split by split.
+    Arrange {
+        workspace: String,
+        kind: String,
+        windows: usize,
+        confidence: f32,
+    },
     /// Launch one browser profile in its own window.
     SpawnProfile {
         class: String,
         name: String,
         workspace: String,
         command: String,
-        call: String,
+        call: Action,
     },
     /// Pair windows that arrive with these saved entries, and place the ones
     /// the launch rules could not reach.
@@ -109,7 +127,7 @@ pub enum Step {
     MoveWorkspace {
         workspace: String,
         monitor: String,
-        call: String,
+        call: Action,
         /// Why this monitor, whenever it is not simply the same connector.
         reason: Option<String>,
     },
@@ -138,10 +156,17 @@ pub enum Step {
         workspace: String,
         first: bool,
         command: String,
-        call: String,
+        call: Action,
+    },
+    /// Put windows that are open by now into one group, in this order.
+    Regroup {
+        group: u32,
+        workspace: String,
+        clients: Vec<usize>,
+        classes: Vec<String>,
     },
     /// Bring a monitor or a workspace forward.
-    Focus { call: String },
+    Focus { call: Action },
     /// Focus whichever window the saved focused client turned into.
     FocusWindow { client: usize },
 }
@@ -155,13 +180,12 @@ pub struct RestorePlan {
     /// Programs this restore launches: windows plus browser profiles.
     pub launches: usize,
     pub already_open: usize,
+    /// `--layout-only`: saved windows with no open window to stand for them.
+    pub not_open: usize,
     pub groups_unrestored: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct Geometry {
-    pub at: [i32; 2],
-    pub size: [i32; 2],
+    /// The windows on screen when this was decided, by address.
+    #[serde(skip)]
+    pub open_before: HashSet<String>,
 }
 
 /// Decide the restore.
@@ -177,414 +201,604 @@ pub fn plan(
     opts: &RestoreOptions,
     use_uwsm: bool,
 ) -> RestorePlan {
-    let mut steps = Vec::new();
-    let mut already_open = 0;
-
     // Where each saved monitor's workspaces go. Decided first: a floating
     // window carried to another monitor launches with its new geometry.
     let by_identity =
         opts.saved_topology || config.monitors.missing != MissingMonitor::PreserveNumbers;
     let wanted = workspace_monitors(session);
-    let placements: BTreeMap<&str, Placement<'_>> = match monitors {
-        Some(live_monitors) => wanted
-            .values()
-            .chain(session.monitors.iter().map(|m| &m.name))
-            .map(|saved| {
-                let record = session.monitors.iter().find(|m| &m.name == saved);
-                (
-                    saved.as_str(),
-                    topology::place(saved, record, live_monitors, &config.monitors, by_identity),
-                )
-            })
-            .collect(),
-        None => BTreeMap::new(),
-    };
+    let placements: BTreeMap<&str, Placement<'_>> = monitors
+        .into_iter()
+        .flat_map(|live| {
+            wanted
+                .values()
+                .chain(session.monitors.iter().map(|m| &m.name))
+                .map(move |saved| {
+                    let record = session.monitors.iter().find(|m| &m.name == saved);
+                    (
+                        saved.as_str(),
+                        topology::place(saved, record, live, &config.monitors, by_identity),
+                    )
+                })
+        })
+        .collect();
     let geometry = if by_identity {
         carried_geometry(session, &wanted, &placements)
     } else {
         BTreeMap::new()
     };
 
-    // Tiled windows first, in their old reading order, so the layout
-    // re-tiles roughly as it was; floating windows are positioned explicitly.
-    let mut order: Vec<usize> = (0..session.clients.len()).collect();
-    order.sort_by(|&a, &b| {
-        let (a, b) = (&session.clients[a], &session.clients[b]);
-        a.floating
-            .cmp(&b.floating)
-            .then(a.workspace.selector().cmp(&b.workspace.selector()))
-            .then(a.at[1].cmp(&b.at[1]))
-            .then(a.at[0].cmp(&b.at[0]))
-    });
-
-    // `--missing-only`: which saved windows are already on screen, paired
-    // the way the sweep pairs arrivals. A terminal open on workspace 2 is the
-    // one saved there, so it is the one saved on workspace 1 that launches.
-    let open: HashMap<usize, &str> = if opts.missing_only {
-        let saved: Vec<&SessionClient> = session.clients.iter().collect();
-        let windows: Vec<&HyprClient> = live.iter().collect();
-        matching::pair_all(&saved, &windows)
-            .into_iter()
-            .zip(live)
-            .filter_map(|(pair, window)| pair.map(|(i, _)| (i, window.address.as_str())))
-            .collect()
+    // Which saved windows are already on screen, paired the way the sweep
+    // pairs arrivals. A terminal open on workspace 2 is the one saved there,
+    // so it is the one saved on workspace 1 that is missing.
+    let open: HashMap<usize, &HyprClient> = if opts.missing_only || opts.layout_only {
+        already_on_screen(session, live)
     } else {
         HashMap::new()
     };
 
-    // Saved trees to rebuild, workspace by workspace, before the windows
-    // launched in reading order.
-    let mode = config.restore.layout;
-    let mut rebuilt: HashSet<usize> = HashSet::new();
-    for ws in &session.workspaces {
-        match layout_replay(session, ws, live, &open, config) {
-            Ok(None) => {}
-            Err(reason) => steps.push(Step::LayoutSkipped {
-                workspace: ws.workspace.selector(),
-                reason,
-            }),
-            Ok(Some((tree, kind))) => {
-                let workspace = ws.workspace.selector();
-                steps.push(Step::LayoutBegin {
-                    workspace: workspace.clone(),
-                    kind: kind.to_string(),
-                    windows: layout::leaves(tree).len(),
-                    confidence: ws.layout_confidence.unwrap_or(0.0),
-                });
-                for op in layout::replay(tree, kind) {
-                    steps.push(match op {
-                        ReplayOp::Spawn(index) => {
-                            let client = &session.clients[index];
-                            rebuilt.insert(index);
-                            let command = launch_command(&client.launch.argv, use_uwsm);
-                            Step::LayoutSpawn {
-                                client: index,
-                                class: client.class.clone(),
-                                workspace: workspace.clone(),
-                                call: exec_call(&command, &client.workspace, client),
-                                command,
-                            }
-                        }
-                        ReplayOp::Message { focus, message } => Step::LayoutMessage {
-                            workspace: workspace.clone(),
-                            focus,
-                            class: session.clients[focus].class.clone(),
-                            call: format!("hl.dsp.layout({})", lua_str(&message)),
-                            message,
-                        },
-                    });
-                }
-            }
-        }
+    let mut planner = Planner {
+        session,
+        live,
+        config,
+        opts,
+        use_uwsm,
+        geometry,
+        open,
+        rebuilt: HashSet::new(),
+        steps: Vec::new(),
+        after: Vec::new(),
+        already_open: 0,
+        not_open: 0,
+    };
+    planner.layouts();
+    let (launched, unrestored) = planner.groups();
+    if opts.layout_only {
+        planner.place();
+    } else {
+        planner.launches(&launched);
+        planner.profiles();
+        // Everything not already on screen: windows launched above, and
+        // those their programs reopen on their own.
+        let expect = (0..session.clients.len())
+            .filter(|i| !planner.open.contains_key(i))
+            .collect();
+        planner.steps.push(Step::Sweep { expect });
     }
-
-    // Window groups to rebuild, and why the others are not.
-    let mut regroup: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    let mut unrestored: Vec<(u32, Vec<usize>, String)> = Vec::new();
-    for (group, members) in grouped_sets(session) {
-        match group_rebuild(session, &members, &open, &rebuilt, config) {
-            Ok(ordered) => {
-                regroup.insert(group, ordered);
-            }
-            Err(reason) => unrestored.push((group, members, reason)),
-        }
-    }
-    let group_of: HashMap<usize, u32> = regroup
-        .iter()
-        .flat_map(|(g, members)| members.iter().map(move |m| (*m, *g)))
-        .collect();
-    let mut groups_emitted: HashSet<u32> = HashSet::new();
-
-    let mut previous_tiled: Option<String> = None;
-    for index in order {
-        let client: &SessionClient = &session.clients[index];
-        if rebuilt.contains(&index) {
-            continue;
-        }
-        if let Some(&group) = group_of.get(&index) {
-            // The whole group goes where its first member falls in reading
-            // order; the other members were launched with it.
-            if groups_emitted.insert(group) {
-                let members = &regroup[&group];
-                let workspace = client.workspace.selector();
-                steps.push(Step::GroupBegin {
-                    group,
-                    workspace: workspace.clone(),
-                    classes: members
-                        .iter()
-                        .map(|i| session.clients[*i].class.clone())
-                        .collect(),
-                });
-                for (n, &member) in members.iter().enumerate() {
-                    let c = &session.clients[member];
-                    let command = launch_command(&c.launch.argv, use_uwsm);
-                    let placed = with_geometry(c, geometry.get(&member));
-                    steps.push(Step::GroupSpawn {
-                        group,
-                        client: member,
-                        class: c.class.clone(),
-                        workspace: workspace.clone(),
-                        first: n == 0,
-                        call: exec_call(&command, &c.workspace, &placed),
-                        command,
-                    });
-                }
-                if !client.floating {
-                    previous_tiled = Some(workspace);
-                }
-            }
-            continue;
-        }
-        if let Some(address) = open.get(&index) {
-            already_open += 1;
-            steps.push(Step::AlreadyOpen {
-                client: index,
-                class: client.class.clone(),
-                address: address.to_string(),
-            });
-            continue;
-        }
-        if !client.launch.spawn {
-            continue;
-        }
-        let workspace = client.workspace.selector();
-        let tiled = !client.floating;
-        let command = launch_command(&client.launch.argv, use_uwsm);
-        let placed = with_geometry(client, geometry.get(&index));
-        steps.push(Step::Spawn {
-            client: index,
-            class: client.class.clone(),
-            wait_for_previous: tiled
-                && mode != LayoutMode::Off
-                && previous_tiled.as_deref() == Some(workspace.as_str()),
-            call: exec_call(&command, &client.workspace, &placed),
-            command,
-            workspace: workspace.clone(),
-            tiled,
-        });
-        if tiled {
-            previous_tiled = Some(workspace);
-        }
-    }
-
-    let providers = ProviderSet::from_config(config);
-    for profile in &session.browser_profiles {
-        let Some(browser) = providers.browser_for(&profile.class) else {
-            continue;
-        };
-        let command = launch_command(&profile_argv(&browser, profile), use_uwsm);
-        let workspace = WorkspaceRef::new(
-            profile.workspace.parse().unwrap_or(0),
-            profile.workspace.clone(),
-        );
-        steps.push(Step::SpawnProfile {
-            class: profile.class.clone(),
-            name: profile.name.clone(),
-            workspace: profile.workspace.clone(),
-            call: format!(
-                "hl.dsp.exec_cmd({}, {{ workspace = {} }})",
-                lua_long_str(&command),
-                lua_str(&format!("{} silent", workspace.selector()))
-            ),
-            command,
-        });
-    }
-
-    // Everything not already on screen: windows launched above, and those
-    // their programs reopen on their own.
-    steps.push(Step::Sweep {
-        expect: (0..session.clients.len())
-            .filter(|i| !open.contains_key(i))
-            .collect(),
-    });
-
-    // After the windows exist: Hyprland has no workspace to move until
-    // something is on it. A session saved docked must still restore on the
-    // road, so a missing monitor is noted and skipped.
     if monitors.is_some() {
-        for (workspace, saved) in &wanted {
-            match placements
-                .get(saved.as_str())
-                .and_then(|p| p.live().map(|l| (p, l)))
-            {
-                Some((placement, live)) => steps.push(Step::MoveWorkspace {
-                    call: workspace_move_call(workspace, &live.name),
-                    workspace: workspace.clone(),
-                    monitor: live.name.clone(),
-                    reason: placement.reason(saved),
-                }),
-                None => steps.push(Step::MonitorMissing {
-                    workspace: workspace.clone(),
-                    monitor: saved.clone(),
-                }),
-            }
-        }
+        planner.workspaces(&wanted, &placements);
     }
-
+    let after = std::mem::take(&mut planner.after);
+    planner.steps.extend(after);
     for (group, members, reason) in &unrestored {
-        steps.push(Step::GroupUnrestored {
+        planner.steps.push(Step::GroupUnrestored {
             group: *group,
-            classes: members
-                .iter()
-                .map(|i| session.clients[*i].class.clone())
-                .collect(),
+            classes: planner.classes(members),
             reason: reason.clone(),
         });
     }
+    planner.focus(by_identity.then_some(&placements));
 
-    // Last, after every window is in place; anything earlier would be undone
-    // by the placements that follow.
-    for monitor in &session.monitors {
-        let Some(workspace) = &monitor.active_workspace else {
-            continue;
-        };
-        // A special workspace is an overlay, not a resting state.
-        if workspace.is_special() {
-            continue;
-        }
-        // By connector, as before 0.2.0 — unless monitors are being matched by
-        // identity, in which case focus follows the monitor the workspaces
-        // went to, and a monitor that went nowhere is not focused at all.
-        let name = if by_identity {
-            match placements.get(monitor.name.as_str()).and_then(|p| p.live()) {
-                Some(live) => live.name.clone(),
-                None => continue,
-            }
-        } else {
-            monitor.name.clone()
-        };
-        steps.push(Step::Focus {
-            call: format!("hl.dsp.focus({{ monitor = {} }})", lua_str(&name)),
-        });
-        steps.push(Step::Focus {
-            call: format!(
-                "hl.dsp.focus({{ workspace = {} }})",
-                lua_str(&workspace.selector())
-            ),
-        });
-    }
-    // Focusing the window last also brings its monitor and workspace forward.
-    if let Some(client) = session.focused_client() {
-        steps.push(Step::FocusWindow { client });
-    }
-
-    let launches = steps
-        .iter()
-        .filter(|s| {
-            matches!(
-                s,
-                Step::Spawn { .. }
-                    | Step::SpawnProfile { .. }
-                    | Step::LayoutSpawn { .. }
-                    | Step::GroupSpawn { .. }
-            )
-        })
-        .count();
+    let launches = planner.steps.iter().filter(|s| s.is_launch()).count();
     RestorePlan {
-        steps,
-        geometry,
+        steps: planner.steps,
+        geometry: planner.geometry,
         launches,
-        already_open,
+        already_open: planner.already_open,
+        not_open: planner.not_open,
         groups_unrestored: unrestored.len(),
+        open_before: live.iter().map(|w| w.address.clone()).collect(),
     }
 }
 
-/// Whether a window group is rebuilt: its members in the order to launch
-/// them, or why it comes back as separate windows.
-fn group_rebuild(
+/// Which live window each saved one is. In the compositor run it was saved
+/// in, a window is known by its address; anything else is matched the way
+/// the sweep matches arrivals.
+fn already_on_screen<'a>(
     session: &Session,
-    members: &[usize],
-    open: &HashMap<usize, &str>,
-    rebuilt: &HashSet<usize>,
-    config: &Config,
-) -> Result<Vec<usize>, String> {
-    if config.restore.groups != GroupMode::Regroup {
-        return Err("set [restore] groups = \"regroup\" to rebuild window groups".into());
+    live: &'a [HyprClient],
+) -> HashMap<usize, &'a HyprClient> {
+    // A terminal elsewhere is not the one a context on workspace 3 wants.
+    let live = crate::context::within_scope(session, live);
+    let mut open: HashMap<usize, &HyprClient> = HashMap::new();
+    for (i, client) in session.clients.iter().enumerate() {
+        let same = |w: &&&HyprClient| w.address == client.address && w.class == client.class;
+        if let Some(window) = live.iter().find(same) {
+            open.insert(i, window);
+        }
     }
-    let first = &session.clients[members[0]];
-    if members
+    let left: Vec<usize> = (0..session.clients.len())
+        .filter(|i| !open.contains_key(i))
+        .collect();
+    let windows: Vec<&HyprClient> = live
         .iter()
-        .any(|&i| !session.clients[i].workspace.same(&first.workspace))
-    {
-        return Err("its members were saved on different workspaces".into());
+        .copied()
+        .filter(|w| !open.values().any(|o| o.address == w.address))
+        .collect();
+    let saved: Vec<&SessionClient> = left.iter().map(|&i| &session.clients[i]).collect();
+    let pairs = matching::pair_all(&saved, &windows);
+    for (pair, window) in pairs.into_iter().zip(windows) {
+        if let Some((i, _)) = pair {
+            open.insert(left[i], window);
+        }
     }
-    if first.workspace.is_special() {
-        return Err("it was on a special workspace, which focusing would toggle".into());
-    }
-    if let Some(&i) = members.iter().find(|&&i| !session.clients[i].launch.spawn) {
-        return Err(format!(
-            "{} is reopened by its own program, not launched, so it cannot be put in the group",
-            session.clients[i].class
-        ));
-    }
-    if members.iter().any(|i| open.contains_key(i)) {
-        return Err("some of its windows were already open".into());
-    }
-    if members.iter().any(|i| rebuilt.contains(i)) {
-        return Err("its windows are part of a layout rebuild".into());
-    }
-    let mut ordered = members.to_vec();
-    ordered.sort_by_key(|&i| (session.clients[i].group_position.unwrap_or(u32::MAX), i));
-    Ok(ordered)
+    open
 }
 
-/// Whether a workspace's saved tree is rebuilt: `Ok(Some)` with the tree and
-/// its kind, `Ok(None)` when there is nothing to decide (reading order is
-/// configured, or nothing was recorded), `Err` with the reason a recorded
-/// tree is passed over.
-fn layout_replay<'a>(
+/// A plan being put together.
+struct Planner<'a> {
     session: &'a Session,
-    ws: &'a Workspace,
-    live: &[HyprClient],
-    open: &HashMap<usize, &str>,
-    config: &Config,
-) -> Result<Option<(&'a LayoutNode, &'a str)>, String> {
-    let mode = config.restore.layout;
-    if !matches!(mode, LayoutMode::BestEffort | LayoutMode::Strict) {
-        return Ok(None);
+    live: &'a [HyprClient],
+    config: &'a Config,
+    opts: &'a RestoreOptions,
+    use_uwsm: bool,
+    geometry: BTreeMap<usize, Geometry>,
+    /// Saved windows that are already on screen, and as which.
+    open: HashMap<usize, &'a HyprClient>,
+    /// Saved windows a layout rebuild launches.
+    rebuilt: HashSet<usize>,
+    steps: Vec<Step>,
+    /// What can only be done once every window is there.
+    after: Vec<Step>,
+    already_open: usize,
+    not_open: usize,
+}
+
+/// How something saved as a whole — a split tree, a group — is put back.
+enum Rebuild<T> {
+    /// Launched piece by piece into place.
+    Launched(T),
+    /// Put together from windows that are open once the sweep is done.
+    Afterwards(T),
+}
+
+type SavedTree<'a> = (&'a LayoutNode, &'a str);
+type Unrestored = (u32, Vec<usize>, String);
+
+impl<'a> Planner<'a> {
+    fn command(&self, client: &SessionClient) -> String {
+        launch_command(&client.launch.argv, self.use_uwsm)
     }
-    let Some(kind) = ws.layout_kind.as_deref() else {
-        return Ok(None);
-    };
-    let confidence = ws.layout_confidence.unwrap_or(0.0);
-    let Some(tree) = &ws.layout else {
-        return Err("no split tree could be read from its windows when it was saved".into());
-    };
-    if ws.workspace.is_special() {
-        return Err(
-            "a special workspace is an overlay; its windows are not rebuilt as a tree".into(),
-        );
+
+    /// What launches a saved window where the plan puts it.
+    fn launch(&self, index: usize) -> (String, Action) {
+        let client = &self.session.clients[index];
+        let command = self.command(client);
+        let placed = with_geometry(client, self.geometry.get(&index));
+        let call = launch(&command, &client.workspace, &placed);
+        (command, call)
     }
-    let threshold = config.restore.layout_min_confidence;
-    if mode == LayoutMode::BestEffort && confidence < threshold {
-        return Err(format!(
-            "its tree was read at confidence {confidence:.2}, below the {threshold:.2} \
-             layout_min_confidence"
-        ));
+
+    fn classes(&self, members: &[usize]) -> Vec<String> {
+        members
+            .iter()
+            .map(|i| self.session.clients[*i].class.clone())
+            .collect()
     }
-    let leaves = layout::leaves(tree);
-    let tiled: HashSet<usize> = session
-        .clients
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.workspace.same(&ws.workspace) && !c.floating)
-        .map(|(i, _)| i)
-        .collect();
-    if leaves.len() != tiled.len() || leaves.iter().any(|i| !tiled.contains(i)) {
-        return Err("its tree does not cover the windows saved on it".into());
+
+    // ── saved trees ──
+
+    /// Saved trees to rebuild, workspace by workspace, before the windows
+    /// launched in reading order.
+    fn layouts(&mut self) {
+        for ws in &self.session.workspaces {
+            let workspace = ws.workspace.selector();
+            let confidence = ws.layout_confidence.unwrap_or(0.0);
+            match self.layout(ws) {
+                Ok(None) => {}
+                Err(reason) => self.steps.push(Step::LayoutSkipped { workspace, reason }),
+                Ok(Some(Rebuild::Afterwards((tree, kind)))) => self.after.push(Step::Arrange {
+                    workspace,
+                    kind: kind.to_string(),
+                    windows: layout::leaves(tree).len(),
+                    confidence,
+                }),
+                Ok(Some(Rebuild::Launched((tree, kind)))) => {
+                    self.steps.push(Step::LayoutBegin {
+                        workspace: workspace.clone(),
+                        kind: kind.to_string(),
+                        windows: layout::leaves(tree).len(),
+                        confidence,
+                    });
+                    for op in layout::replay(tree, kind) {
+                        let step = self.layout_step(op, &workspace);
+                        self.steps.push(step);
+                    }
+                }
+            }
+        }
     }
-    if let Some(&i) = leaves.iter().find(|&&i| !session.clients[i].launch.spawn) {
-        return Err(format!(
-            "{} is reopened by its own program, not launched, so it cannot be placed in the tree",
-            session.clients[i].class
-        ));
+
+    fn layout_step(&mut self, op: ReplayOp, workspace: &str) -> Step {
+        let class = |i: usize| self.session.clients[i].class.clone();
+        match op {
+            ReplayOp::Spawn(index) => {
+                self.rebuilt.insert(index);
+                let (command, call) = self.launch(index);
+                Step::LayoutSpawn {
+                    client: index,
+                    class: class(index),
+                    workspace: workspace.to_string(),
+                    command,
+                    call,
+                }
+            }
+            ReplayOp::Message { focus, message } => Step::LayoutMessage {
+                workspace: workspace.to_string(),
+                focus,
+                class: class(focus),
+                call: Action::Layout(message.clone()),
+                message,
+            },
+        }
     }
-    if leaves.iter().any(|i| open.contains_key(i))
-        || live.iter().any(|w| w.workspace.same(&ws.workspace))
-    {
-        return Err("it already has windows open".into());
+
+    /// Whether and how a workspace's saved tree is rebuilt: `Ok(None)` when
+    /// there is nothing to decide (reading order is configured, or nothing
+    /// was recorded), `Err` with the reason a recorded tree is passed over.
+    fn layout(&self, ws: &'a Workspace) -> Result<Option<Rebuild<SavedTree<'a>>>, String> {
+        let mode = self.config.restore.layout;
+        let wanted = match mode {
+            LayoutMode::BestEffort | LayoutMode::Strict => true,
+            // Asked for by name, so only "off" says no.
+            LayoutMode::ReadingOrder => self.opts.layout_only,
+            LayoutMode::Off => false,
+        };
+        let (true, Some(kind)) = (wanted, ws.layout_kind.as_deref()) else {
+            return Ok(None);
+        };
+        let confidence = ws.layout_confidence.unwrap_or(0.0);
+        let Some(tree) = &ws.layout else {
+            return Err("no split tree could be read from its windows when it was saved".into());
+        };
+        if ws.workspace.is_special() {
+            return Err(
+                "a special workspace is an overlay; its windows are not rebuilt as a tree".into(),
+            );
+        }
+        let threshold = self.config.restore.layout_min_confidence;
+        if mode != LayoutMode::Strict && confidence < threshold {
+            return Err(format!(
+                "its tree was read at confidence {confidence:.2}, below the {threshold:.2} \
+                 layout_min_confidence"
+            ));
+        }
+        let clients = &self.session.clients;
+        let leaves = layout::leaves(tree);
+        let tiled: HashSet<usize> = (0..clients.len())
+            .filter(|&i| clients[i].workspace.same(&ws.workspace) && !clients[i].floating)
+            .collect();
+        if leaves.len() != tiled.len() || leaves.iter().any(|i| !tiled.contains(i)) {
+            return Err("its tree does not cover the windows saved on it".into());
+        }
+        if self.opts.layout_only {
+            return match leaves.iter().find(|i| !self.open.contains_key(i)) {
+                Some(&i) => Err(format!("its {} window is not open", clients[i].class)),
+                None => Ok(Some(Rebuild::Afterwards((tree, kind)))),
+            };
+        }
+        // A window that is none of ours keeps its place.
+        let stranger = self.live.iter().any(|w| {
+            w.workspace.same(&ws.workspace)
+                && !w.floating
+                && !leaves
+                    .iter()
+                    .any(|i| self.open.get(i).is_some_and(|o| o.address == w.address))
+        });
+        if stranger {
+            return Err("it already has windows open".into());
+        }
+        // Launched split by split when every window is ours to launch.
+        // Otherwise -- a browser that reopens its own, a window already here
+        // -- the tree is put together once they have all arrived.
+        let ours = leaves
+            .iter()
+            .all(|i| clients[*i].launch.spawn && !self.open.contains_key(i));
+        Ok(Some(if ours {
+            Rebuild::Launched((tree, kind))
+        } else {
+            Rebuild::Afterwards((tree, kind))
+        }))
     }
-    Ok(Some((tree, kind)))
+
+    // ── window groups ──
+
+    /// Window groups to launch as groups, and why the others are not.
+    /// Those put together afterwards are queued.
+    fn groups(&mut self) -> (BTreeMap<u32, Vec<usize>>, Vec<Unrestored>) {
+        let mut launched = BTreeMap::new();
+        let mut unrestored = Vec::new();
+        for (group, members) in grouped_sets(self.session) {
+            if self.opts.layout_only && self.still_grouped(&members) {
+                continue;
+            }
+            match self.group(&members) {
+                Ok(Rebuild::Launched(ordered)) => {
+                    launched.insert(group, ordered);
+                }
+                Ok(Rebuild::Afterwards(ordered)) => self.after.push(Step::Regroup {
+                    group,
+                    workspace: self.session.clients[ordered[0]].workspace.selector(),
+                    classes: self.classes(&ordered),
+                    clients: ordered,
+                }),
+                Err(reason) => unrestored.push((group, members, reason)),
+            }
+        }
+        (launched, unrestored)
+    }
+
+    /// Whether these windows are open and in one group already.
+    fn still_grouped(&self, members: &[usize]) -> bool {
+        let open: Option<Vec<&&HyprClient>> = members.iter().map(|i| self.open.get(i)).collect();
+        open.is_some_and(|open| {
+            open[0].grouped.len() == open.len()
+                && open.iter().all(|w| open[0].grouped.contains(&w.address))
+        })
+    }
+
+    /// Whether and how a window group is rebuilt, with its members in tab
+    /// order, or why it comes back as separate windows.
+    fn group(&self, members: &[usize]) -> Result<Rebuild<Vec<usize>>, String> {
+        let clients = &self.session.clients;
+        if self.config.restore.groups != GroupMode::Regroup {
+            return Err("set [restore] groups = \"regroup\" to rebuild window groups".into());
+        }
+        let first = &clients[members[0]];
+        if members
+            .iter()
+            .any(|&i| !clients[i].workspace.same(&first.workspace))
+        {
+            return Err("its members were saved on different workspaces".into());
+        }
+        if first.workspace.is_special() {
+            return Err("it was on a special workspace, which focusing would toggle".into());
+        }
+        if members.iter().any(|i| self.rebuilt.contains(i)) {
+            return Err("its windows are part of a layout rebuild".into());
+        }
+        let mut ordered = members.to_vec();
+        ordered.sort_by_key(|&i| (clients[i].group_position.unwrap_or(u32::MAX), i));
+        if self.opts.layout_only {
+            return match members.iter().find(|i| !self.open.contains_key(i)) {
+                Some(&i) => Err(format!("its {} window is not open", clients[i].class)),
+                None => Ok(Rebuild::Afterwards(ordered)),
+            };
+        }
+        let ours = members
+            .iter()
+            .all(|i| clients[*i].launch.spawn && !self.open.contains_key(i));
+        Ok(if ours {
+            Rebuild::Launched(ordered)
+        } else {
+            Rebuild::Afterwards(ordered)
+        })
+    }
+
+    // ── windows ──
+
+    /// `--layout-only`: put what is open where it was, and leave the rest.
+    fn place(&mut self) {
+        for (index, client) in self.session.clients.iter().enumerate() {
+            let Some(window) = self.open.get(&index) else {
+                self.not_open += 1;
+                continue;
+            };
+            let target = with_geometry(client, self.geometry.get(&index));
+            let mut calls = Vec::new();
+            if needs_placement(&target, window) {
+                calls = placement(&target, &window.address);
+            }
+            if window.floating && !target.floating {
+                calls.push(Action::Tile {
+                    window: window.address.clone(),
+                });
+            }
+            let (class, address) = (client.class.clone(), window.address.clone());
+            self.steps.push(if calls.is_empty() {
+                self.already_open += 1;
+                Step::AlreadyOpen {
+                    client: index,
+                    class,
+                    address,
+                }
+            } else {
+                Step::Place {
+                    client: index,
+                    class,
+                    address,
+                    calls,
+                }
+            });
+        }
+    }
+
+    /// Tiled windows first, in their old reading order, so the layout
+    /// re-tiles roughly as it was; floating windows are positioned
+    /// explicitly.
+    fn reading_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.session.clients.len()).collect();
+        order.sort_by(|&a, &b| {
+            let (a, b) = (&self.session.clients[a], &self.session.clients[b]);
+            a.floating
+                .cmp(&b.floating)
+                .then(a.workspace.selector().cmp(&b.workspace.selector()))
+                .then(a.at[1].cmp(&b.at[1]))
+                .then(a.at[0].cmp(&b.at[0]))
+        });
+        order
+    }
+
+    fn launches(&mut self, groups: &BTreeMap<u32, Vec<usize>>) {
+        let group_of: HashMap<usize, u32> = groups
+            .iter()
+            .flat_map(|(g, members)| members.iter().map(move |m| (*m, *g)))
+            .collect();
+        let mut groups_emitted: HashSet<u32> = HashSet::new();
+        let mut previous_tiled: Option<String> = None;
+        for index in self.reading_order() {
+            let client = &self.session.clients[index];
+            if self.rebuilt.contains(&index) {
+                continue;
+            }
+            let workspace = client.workspace.selector();
+            let tiled = !client.floating;
+            if let Some(&group) = group_of.get(&index) {
+                // The whole group goes where its first member falls in
+                // reading order; the other members were launched with it.
+                if groups_emitted.insert(group) {
+                    self.launch_group(group, &groups[&group], &workspace);
+                    if tiled {
+                        previous_tiled = Some(workspace);
+                    }
+                }
+                continue;
+            }
+            if let Some(window) = self.open.get(&index) {
+                self.already_open += 1;
+                self.steps.push(Step::AlreadyOpen {
+                    client: index,
+                    class: client.class.clone(),
+                    address: window.address.clone(),
+                });
+                continue;
+            }
+            if !client.launch.spawn {
+                continue;
+            }
+            let (command, call) = self.launch(index);
+            self.steps.push(Step::Spawn {
+                client: index,
+                class: client.class.clone(),
+                wait_for_previous: tiled
+                    && self.config.restore.layout != LayoutMode::Off
+                    && previous_tiled.as_deref() == Some(workspace.as_str()),
+                call,
+                command,
+                workspace: workspace.clone(),
+                tiled,
+            });
+            if tiled {
+                previous_tiled = Some(workspace);
+            }
+        }
+    }
+
+    fn launch_group(&mut self, group: u32, members: &[usize], workspace: &str) {
+        self.steps.push(Step::GroupBegin {
+            group,
+            workspace: workspace.to_string(),
+            classes: self.classes(members),
+        });
+        for (n, &member) in members.iter().enumerate() {
+            let (command, call) = self.launch(member);
+            self.steps.push(Step::GroupSpawn {
+                group,
+                client: member,
+                class: self.session.clients[member].class.clone(),
+                workspace: workspace.to_string(),
+                first: n == 0,
+                call,
+                command,
+            });
+        }
+    }
+
+    fn profiles(&mut self) {
+        if self.session.browser_profiles.is_empty() {
+            return;
+        }
+        let providers = ProviderSet::from_config(self.config);
+        for profile in &self.session.browser_profiles {
+            let Some(browser) = providers.browser_for(&profile.class) else {
+                continue;
+            };
+            let command = launch_command(&profile_argv(&browser, profile), self.use_uwsm);
+            let workspace = WorkspaceRef::new(
+                profile.workspace.parse().unwrap_or(0),
+                profile.workspace.clone(),
+            );
+            self.steps.push(Step::SpawnProfile {
+                class: profile.class.clone(),
+                name: profile.name.clone(),
+                workspace: profile.workspace.clone(),
+                call: Action::Launch {
+                    command: command.clone(),
+                    workspace: workspace.selector(),
+                    float: None,
+                    pinned: false,
+                },
+                command,
+            });
+        }
+    }
+
+    // ── monitors and focus ──
+
+    /// After the windows exist: Hyprland has no workspace to move until
+    /// something is on it. A session saved docked must still restore on the
+    /// road, so a missing monitor is noted and skipped.
+    fn workspaces(
+        &mut self,
+        wanted: &BTreeMap<String, String>,
+        placements: &BTreeMap<&str, Placement<'_>>,
+    ) {
+        for (workspace, saved) in wanted {
+            let placement = placements.get(saved.as_str());
+            let step = match placement.and_then(|p| Some((p, p.live()?))) {
+                Some((placement, live)) => Step::MoveWorkspace {
+                    call: Action::WorkspaceToMonitor {
+                        workspace: workspace.clone(),
+                        monitor: live.name.clone(),
+                    },
+                    workspace: workspace.clone(),
+                    monitor: live.name.clone(),
+                    reason: placement.reason(saved),
+                },
+                None => Step::MonitorMissing {
+                    workspace: workspace.clone(),
+                    monitor: saved.clone(),
+                },
+            };
+            self.steps.push(step);
+        }
+    }
+
+    /// Last, after every window is in place; anything earlier would be
+    /// undone by the placements that follow.
+    ///
+    /// By connector, as before 0.2.0 — unless monitors are being matched by
+    /// identity (`placements`), in which case focus follows the monitor the
+    /// workspaces went to, and a monitor that went nowhere is not focused.
+    fn focus(&mut self, placements: Option<&BTreeMap<&str, Placement<'_>>>) {
+        for monitor in &self.session.monitors {
+            // A special workspace is an overlay, not a resting state.
+            let Some(workspace) = monitor
+                .active_workspace
+                .as_ref()
+                .filter(|w| !w.is_special())
+            else {
+                continue;
+            };
+            let name = match placements {
+                Some(p) => match p.get(monitor.name.as_str()).and_then(|p| p.live()) {
+                    Some(live) => live.name.clone(),
+                    None => continue,
+                },
+                None => monitor.name.clone(),
+            };
+            self.steps.push(Step::Focus {
+                call: Action::FocusMonitor(name),
+            });
+            self.steps.push(Step::Focus {
+                call: Action::FocusWorkspace(workspace.selector()),
+            });
+        }
+        // Focusing the window last also brings its monitor and workspace
+        // forward.
+        if let Some(client) = self.session.focused_client() {
+            self.steps.push(Step::FocusWindow { client });
+        }
+    }
 }
 
 /// New geometry for floating windows whose workspace is going to a monitor
@@ -634,6 +848,17 @@ pub fn with_geometry(client: &SessionClient, geometry: Option<&Geometry>) -> Ses
 }
 
 impl Step {
+    /// Whether this starts a program.
+    pub fn is_launch(&self) -> bool {
+        matches!(
+            self,
+            Step::Spawn { .. }
+                | Step::SpawnProfile { .. }
+                | Step::LayoutSpawn { .. }
+                | Step::GroupSpawn { .. }
+        )
+    }
+
     /// What the executor reports for a monitor it will not use.
     pub fn monitor_missing_note(workspace: &str, monitor: &str) -> String {
         format!("monitor {monitor} is not attached; leaving workspace {workspace}")
@@ -655,6 +880,7 @@ pub fn render(plan: &RestorePlan, opts: &RestoreOptions) -> RestoreReport {
     let mut report = RestoreReport {
         spawned: plan.launches,
         already_open: plan.already_open,
+        not_open: plan.not_open,
         groups_unrestored: plan.groups_unrestored,
         ..Default::default()
     };
@@ -681,7 +907,8 @@ pub fn render(plan: &RestorePlan, opts: &RestoreOptions) -> RestoreReport {
             }
             Step::LayoutMessage { class, call, .. } => {
                 out.push(format!(
-                    "  hyprctl dispatch hl.dsp.focus({{ window = <the {class} window> }})"
+                    "  hyprctl dispatch {}",
+                    focus_unknown(&format!("the {class} window"))
                 ));
                 out.push(format!("  hyprctl dispatch {call}"));
             }
@@ -772,20 +999,46 @@ pub fn render(plan: &RestorePlan, opts: &RestoreOptions) -> RestoreReport {
                 ..
             } => {
                 if !*first {
-                    out.push(
-                        "  hyprctl dispatch hl.dsp.focus({ window = <the group> })".to_string(),
-                    );
+                    out.push(format!("  hyprctl dispatch {}", focus_unknown("the group")));
                 }
                 out.push(format!("[dry-run] {class} → {command}"));
                 out.push(format!("  hyprctl dispatch {call}"));
                 if *first {
                     out.push(format!(
-                        "  hyprctl dispatch hl.dsp.group.toggle({{ window = <the {class} window> }})"
+                        "  hyprctl dispatch {}",
+                        toggle_group_unknown(&format!("the {class} window"))
                     ));
                 }
             }
+            Step::Place { class, calls, .. } => {
+                out.push(format!("[place] {class}"));
+                out.extend(calls.iter().map(|c| format!("  hyprctl dispatch {c}")));
+            }
+            Step::Arrange {
+                workspace,
+                kind,
+                windows,
+                confidence,
+            } => out.push(format!(
+                "[layout] workspace {workspace}: its {windows} windows moved back into a {kind} \
+                 tree (confidence {confidence:.2}), unless they already are"
+            )),
+            Step::Regroup {
+                group,
+                workspace,
+                classes,
+                ..
+            } => out.push(format!(
+                "[group] group {group} on workspace {workspace} put together from open windows: {}",
+                classes.join(", ")
+            )),
             Step::Sweep { .. } | Step::FocusWindow { .. } => {}
         }
+    }
+    if !opts.verbose {
+        // What is sent to the compositor is for debugging; what will happen
+        // is for everybody.
+        out.retain(|line| !line.starts_with("  hyprctl dispatch "));
     }
     report
 }
@@ -800,6 +1053,7 @@ mod tests {
 
     fn saved(class: &str, ws: (i32, &str), x: i32) -> SessionClient {
         SessionClient {
+            address: String::new(),
             class: class.to_string(),
             initial_class: class.to_string(),
             title: String::new(),
@@ -848,6 +1102,9 @@ mod tests {
         Session {
             schema_version: crate::session::SCHEMA_VERSION,
             created_by: String::new(),
+            instance: None,
+            scope: vec![],
+            project: None,
             loaded_from: None,
             name: "t".to_string(),
             created_at: chrono::Utc::now(),
@@ -1061,7 +1318,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tree_is_not_rebuilt_around_windows_hyprwake_does_not_launch() {
+    fn a_tree_with_windows_hyprwake_does_not_launch_is_put_together_afterwards() {
         let p = plan(
             &tree_session(false),
             &[],
@@ -1070,9 +1327,12 @@ mod tests {
             &RestoreOptions::default(),
             false,
         );
-        assert!(p.steps.iter().any(|s| matches!(s,
-            Step::LayoutSkipped { reason, .. } if reason.contains("reopened by its own program"))));
-        // nor onto a workspace that already has windows
+        let at = |want: fn(&Step) -> bool| p.steps.iter().position(want);
+        let sweep = at(|s| matches!(s, Step::Sweep { .. })).unwrap();
+        let arrange = at(|s| matches!(s, Step::Arrange { windows: 2, .. })).unwrap();
+        assert!(sweep < arrange, "only once its windows have arrived");
+        assert_eq!(spawned(&p).len(), 1);
+        // but not on a workspace somebody else is using
         let busy = plan(
             &tree_session(true),
             &[live("mpv", (2, "2"))],
@@ -1159,12 +1419,16 @@ mod tests {
         let p = plan(&s, &[], None, &config(), &RestoreOptions::default(), false);
         let tail: Vec<&Step> = p.steps.iter().rev().take(3).collect();
         assert_eq!(tail[0], &Step::FocusWindow { client: 1 });
-        assert!(matches!(tail[1], Step::Focus { call } if call.contains("workspace = '1'")));
-        assert!(matches!(tail[2], Step::Focus { call } if call.contains("monitor = 'eDP-1'")));
+        assert!(
+            matches!(tail[1], Step::Focus { call } if call.to_string().contains("workspace = '1'"))
+        );
+        assert!(
+            matches!(tail[2], Step::Focus { call } if call.to_string().contains("monitor = 'eDP-1'"))
+        );
         assert!(!p
             .steps
             .iter()
-            .any(|s| matches!(s, Step::Focus { call } if call.contains("DP-2"))));
+            .any(|s| matches!(s, Step::Focus { call } if call.to_string().contains("DP-2"))));
     }
 
     #[test]
@@ -1193,7 +1457,7 @@ mod tests {
             command,
             "uwsm-app -- google-chrome-stable '--profile-directory=Profile 1' --restore-last-session"
         );
-        assert!(call.contains("workspace = '6 silent'"));
+        assert!(call.to_string().contains("workspace = '6 silent'"));
     }
 
     #[test]
@@ -1202,7 +1466,11 @@ mod tests {
         focused.focus_history_id = 0;
         let s = session(vec![focused]);
         let p = plan(&s, &[], None, &config(), &RestoreOptions::default(), false);
-        let report = render(&p, &RestoreOptions::default());
+        let verbose = RestoreOptions {
+            verbose: true,
+            ..Default::default()
+        };
+        let report = render(&p, &verbose);
         assert_eq!(
             report.details,
             vec![
@@ -1211,6 +1479,8 @@ mod tests {
             ]
         );
         assert_eq!(report.spawned, 1);
+        let brief = render(&p, &RestoreOptions::default());
+        assert_eq!(brief.details, vec!["[dry-run] foot → foot"]);
     }
 
     // ── monitor topology, driven by recorded `hyprctl monitors -j` ──
@@ -1259,11 +1529,11 @@ mod tests {
             .collect()
     }
 
-    fn spawn_call<'a>(p: &'a RestorePlan, class: &str) -> &'a str {
+    fn spawn_call(p: &RestorePlan, class: &str) -> String {
         p.steps
             .iter()
             .find_map(|s| match s {
-                Step::Spawn { class: c, call, .. } if c == class => Some(call.as_str()),
+                Step::Spawn { class: c, call, .. } if c == class => Some(call.to_string()),
                 _ => None,
             })
             .unwrap()
@@ -1315,14 +1585,13 @@ mod tests {
         );
         assert!(spawn_call(&p, "obsidian").contains("move = {768, 60}, size = {720, 480}"));
         // Focus follows the workspaces: the Dell's focus goes to the panel.
-        assert!(p
-            .steps
-            .iter()
-            .any(|s| matches!(s, Step::Focus { call } if call.contains("workspace = '3'"))));
+        assert!(p.steps.iter().any(
+            |s| matches!(s, Step::Focus { call } if call.to_string().contains("workspace = '3'"))
+        ));
         assert!(!p
             .steps
             .iter()
-            .any(|s| matches!(s, Step::Focus { call } if call.contains("'DP-1'"))));
+            .any(|s| matches!(s, Step::Focus { call } if call.to_string().contains("'DP-1'"))));
     }
 
     #[test]
@@ -1416,5 +1685,159 @@ mod tests {
         assert_eq!(json["steps"][0]["class"], "foot");
         assert_eq!(json["steps"][1]["action"], "sweep");
         assert_eq!(json["launches"], 1);
+    }
+
+    // ── --layout-only ──
+
+    fn layout_only() -> RestoreOptions {
+        RestoreOptions {
+            layout_only: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn layout_only_launches_nothing_and_moves_only_what_is_out_of_place() {
+        let mut notes = saved("obsidian", (3, "3"), 100);
+        notes.floating = true;
+        let s = session(vec![
+            saved("foot", (1, "1"), 0),
+            saved("code", (2, "2"), 0),
+            notes,
+            saved("mpv", (4, "4"), 0),
+        ]);
+        let mut tiled_notes = live("obsidian", (3, "3"));
+        tiled_notes.at = [0, 0];
+        let desktop = [
+            live("foot", (1, "1")),
+            live("code", (5, "5")),
+            tiled_notes,
+            live("stranger", (2, "2")),
+        ];
+        let p = plan(&s, &desktop, None, &config(), &layout_only(), false);
+        assert_eq!((p.launches, p.already_open, p.not_open), (0, 1, 1));
+        assert!(!p.steps.iter().any(|s| matches!(s, Step::Sweep { .. })));
+        let placed: Vec<(&str, usize)> = p
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Place { class, calls, .. } => Some((class.as_str(), calls.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(placed, vec![("code", 1), ("obsidian", 4)]);
+    }
+
+    #[test]
+    fn layout_only_tiles_a_window_that_was_tiled() {
+        let s = session(vec![saved("foot", (1, "1"), 0)]);
+        let mut floating = live("foot", (1, "1"));
+        floating.floating = true;
+        let p = plan(&s, &[floating], None, &config(), &layout_only(), false);
+        assert!(p.steps.contains(&Step::Place {
+            client: 0,
+            class: "foot".into(),
+            address: "0xfoot".into(),
+            calls: vec![Action::Tile {
+                window: "0xfoot".into()
+            }],
+        }));
+    }
+
+    /// Asked for by name, so the tree is rebuilt whatever a restore that
+    /// launches would do, short of it being turned off.
+    #[test]
+    fn layout_only_rebuilds_trees_whose_windows_are_all_open() {
+        let s = tree_session(true);
+        let both = [live("foot", (2, "2")), live("code", (7, "7"))];
+        let arranged = |mode, desktop: &[HyprClient]| {
+            plan(&s, desktop, None, &with_layout(mode), &layout_only(), false)
+                .steps
+                .iter()
+                .any(|s| matches!(s, Step::Arrange { .. }))
+        };
+        assert!(arranged(LayoutMode::ReadingOrder, &both));
+        assert!(!arranged(LayoutMode::Off, &both));
+        assert!(!arranged(LayoutMode::ReadingOrder, &both[..1]));
+    }
+
+    #[test]
+    fn merging_rebuilds_a_tree_around_the_windows_already_there() {
+        let s = tree_session(true);
+        let opts = RestoreOptions {
+            missing_only: true,
+            ..Default::default()
+        };
+        let desktop = [live("foot", (2, "2"))];
+        let p = plan(
+            &s,
+            &desktop,
+            None,
+            &with_layout(LayoutMode::BestEffort),
+            &opts,
+            false,
+        );
+        assert_eq!(spawned(&p).len(), 1, "only code is missing");
+        assert!(p.steps.iter().any(|s| matches!(s, Step::Arrange { .. })));
+    }
+
+    fn group_session() -> Session {
+        let mut a = saved("foot", (1, "1"), 0);
+        let mut b = saved("code", (1, "1"), 0);
+        (a.group, a.group_position) = (Some(0), Some(1));
+        (b.group, b.group_position) = (Some(0), Some(0));
+        session(vec![a, b])
+    }
+
+    #[test]
+    fn a_group_with_a_window_hyprwake_does_not_launch_is_put_together_afterwards() {
+        let mut s = group_session();
+        s.clients[1].launch.spawn = false;
+        let mut c = config();
+        c.restore.groups = GroupMode::Regroup;
+        let p = plan(&s, &[], None, &c, &RestoreOptions::default(), false);
+        assert!(p.steps.contains(&Step::Regroup {
+            group: 0,
+            workspace: "1".into(),
+            clients: vec![1, 0],
+            classes: vec!["code".into(), "foot".into()],
+        }));
+        assert_eq!(p.groups_unrestored, 0);
+    }
+
+    #[test]
+    fn layout_only_says_nothing_of_a_group_that_is_still_one() {
+        let s = group_session();
+        let grouped = |tabs: &[&str]| -> Vec<HyprClient> {
+            ["foot", "code"]
+                .iter()
+                .map(|class| {
+                    let mut w = live(class, (1, "1"));
+                    w.grouped = tabs.iter().map(|t| t.to_string()).collect();
+                    w
+                })
+                .collect()
+        };
+        let unrestored = |d: &[HyprClient]| {
+            plan(&s, d, None, &config(), &layout_only(), false).groups_unrestored
+        };
+        assert_eq!(unrestored(&grouped(&["0xfoot", "0xcode"])), 0);
+        assert_eq!(unrestored(&grouped(&[])), 1);
+    }
+
+    #[test]
+    fn in_the_same_login_a_window_is_known_by_its_address() {
+        let mut s = session(vec![saved("foot", (1, "1"), 0), saved("foot", (2, "2"), 0)]);
+        s.clients[0].address = "0xa".into();
+        s.clients[1].address = "0xb".into();
+        // Swapped since: by workspace alone each would be taken for the other.
+        let mut a = live("foot", (2, "2"));
+        a.address = "0xa".into();
+        let mut b = live("foot", (1, "1"));
+        b.address = "0xb".into();
+        let p = plan(&s, &[a, b], None, &config(), &layout_only(), false);
+        assert!(p.steps.iter().any(|s| matches!(s,
+            Step::Place { client: 0, address, .. } if address == "0xa")));
+        assert_eq!(p.already_open, 0);
     }
 }

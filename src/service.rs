@@ -9,13 +9,6 @@ use std::path::{Path, PathBuf};
 
 pub const UNIT: &str = "hyprwake-watch.service";
 
-pub fn systemd_user_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("~/.config"))
-        .join("systemd")
-        .join("user")
-}
-
 pub fn unit_content(binary: &str) -> String {
     format!(
         "[Unit]\n\
@@ -31,6 +24,9 @@ pub fn unit_content(binary: &str) -> String {
          # --replace so starting the unit takes over from a watcher started\n\
          # by hand, rather than refusing and leaving the old binary running.\n\
          ExecStart={binary} watch --replace\n\
+         # As the session stops, while its windows are still there.\n\
+         ExecStop={binary} save --final\n\
+         TimeoutStopSec=10\n\
          Restart=always\n\
          RestartSec=5\n\
          \n\
@@ -39,16 +35,10 @@ pub fn unit_content(binary: &str) -> String {
     )
 }
 
-fn binary() -> String {
-    which::which("hyprwake")
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "hyprwake".to_string())
-}
-
 pub fn install(systemd_dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(systemd_dir)?;
     let path = systemd_dir.join(UNIT);
-    std::fs::write(&path, unit_content(&binary()))?;
+    std::fs::write(&path, unit_content(&crate::systemd::binary()))?;
     Ok(path)
 }
 
@@ -65,6 +55,27 @@ pub fn uninstall(systemd_dir: &Path) -> std::io::Result<bool> {
 
 pub fn is_installed(systemd_dir: &Path) -> bool {
     systemd_dir.join(UNIT).exists()
+}
+
+/// Whether the installed unit is the one this version writes. One from an
+/// earlier version keeps working, without what was added since.
+pub fn is_current(systemd_dir: &Path) -> bool {
+    std::fs::read_to_string(systemd_dir.join(UNIT)).is_ok_and(|unit| {
+        // Whichever binary it names: that is a choice, not an age.
+        let settings = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(|l| match l.split_once('=') {
+                    Some((key, value)) if key.starts_with("Exec") => {
+                        let args = value.split_once(' ').map_or("", |(_, a)| a);
+                        format!("{key} {args}")
+                    }
+                    _ => l.to_string(),
+                })
+                .collect()
+        };
+        settings(&unit) == settings(&unit_content("hyprwake"))
+    })
 }
 
 /// Reload units and enable the watcher, reporting whether it came up.
@@ -122,6 +133,23 @@ mod tests {
             crate::systemd::take_calls(),
             vec![vec!["disable", "--now", UNIT], vec!["daemon-reload"]]
         );
+    }
+
+    #[test]
+    fn the_unit_saves_last_and_an_older_one_is_told_apart() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(UNIT);
+        let unit = unit_content("/somewhere/else/hyprwake");
+        assert!(unit.contains("ExecStop=/somewhere/else/hyprwake save --final"));
+        std::fs::write(&path, &unit).unwrap();
+        assert!(is_current(dir.path()), "another binary is not another unit");
+        let old: String = unit
+            .lines()
+            .filter(|l| !l.starts_with("ExecStop"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&path, old).unwrap();
+        assert!(!is_current(dir.path()));
     }
 
     #[test]

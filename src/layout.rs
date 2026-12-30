@@ -160,35 +160,42 @@ impl LayoutOptions {
     /// value cannot be read.
     pub fn read(hyprctl: &dyn HyprctlClient) -> Self {
         let d = LayoutOptions::default();
-        let num = |name: &str| hyprctl.get_option(name).and_then(|v| option_number(&v));
-        let gaps_in = num("general.gaps_in").unwrap_or(5.0);
-        let border = num("general.border_size").unwrap_or(1.0);
-        let text = |name: &str, default: &str| {
-            hyprctl
-                .get_option(name)
-                .and_then(|v| v.get("str").and_then(|s| s.as_str()).map(String::from))
-                .unwrap_or_else(|| default.to_string())
-        };
-        let flag = |name: &str, default: bool| {
-            hyprctl
-                .get_option(name)
-                .and_then(|v| {
-                    v.get("bool")
-                        .and_then(|b| b.as_bool())
-                        .or_else(|| v.get("int").and_then(|i| i.as_i64()).map(|i| i != 0))
-                })
+        let mut values = hyprctl
+            .get_options(&[
+                "general.gaps_in",
+                "general.border_size",
+                "general.layout",
+                "dwindle.preserve_split",
+                "dwindle.split_width_multiplier",
+                "master.orientation",
+                "master.new_status",
+                "master.new_on_top",
+            ])
+            .into_iter();
+        let mut next = || values.next().flatten();
+        let text = |v: Option<serde_json::Value>, default: String| {
+            v.and_then(|v| v.get("str").and_then(|s| s.as_str()).map(String::from))
                 .unwrap_or(default)
         };
+        let flag = |v: Option<serde_json::Value>, default: bool| {
+            v.as_ref().and_then(option_flag).unwrap_or(default)
+        };
+        // Struct fields are evaluated in the order written, which is the
+        // order asked for above.
+        let gaps_in = next().as_ref().and_then(option_number).unwrap_or(5.0);
+        let border = next().as_ref().and_then(option_number).unwrap_or(1.0);
         LayoutOptions {
-            layout: text("general.layout", &d.layout),
+            layout: text(next(), d.layout),
             gap: (2.0 * gaps_in + 2.0 * border).round() as i32,
-            preserve_split: flag("dwindle.preserve_split", d.preserve_split),
-            split_width_multiplier: num("dwindle.split_width_multiplier")
+            preserve_split: flag(next(), d.preserve_split),
+            split_width_multiplier: next()
+                .as_ref()
+                .and_then(option_number)
                 .map(|v| v as f32)
                 .unwrap_or(d.split_width_multiplier),
-            master_orientation: text("master.orientation", &d.master_orientation),
-            master_new_status: text("master.new_status", &d.master_new_status),
-            master_new_on_top: flag("master.new_on_top", d.master_new_on_top),
+            master_orientation: text(next(), d.master_orientation),
+            master_new_status: text(next(), d.master_new_status),
+            master_new_on_top: flag(next(), d.master_new_on_top),
         }
     }
 
@@ -211,6 +218,14 @@ impl LayoutOptions {
             Axis::Vertical
         }
     }
+}
+
+/// A yes or no from a `getoption` reply, which older versions report as a
+/// number.
+pub fn option_flag(v: &serde_json::Value) -> Option<bool> {
+    v.get("bool")
+        .and_then(|b| b.as_bool())
+        .or_else(|| v.get("int").and_then(|i| i.as_i64()).map(|i| i != 0))
 }
 
 /// A number from a `getoption` reply: `int`, `float`, or the first value of

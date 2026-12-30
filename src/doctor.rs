@@ -1,6 +1,5 @@
 //! `hyprwake doctor` — what would happen if you saved and restored right now.
 
-use crate::capture::relaunch_argv;
 use crate::config::Config;
 use crate::hyprctl::HyprctlClient;
 use crate::process::ProcessInfoProvider;
@@ -201,11 +200,8 @@ fn groups_check(config: &Config, hyprctl: &dyn HyprctlClient) -> Option<Check> {
     }
     let auto_group = hyprctl
         .get_option("group.auto_group")
-        .and_then(|v| {
-            v.get("bool")
-                .and_then(|b| b.as_bool())
-                .or_else(|| v.get("int").and_then(|i| i.as_i64()).map(|i| i != 0))
-        })
+        .as_ref()
+        .and_then(crate::layout::option_flag)
         .unwrap_or(true);
     Some(if auto_group {
         Check::new("groups", Status::Ok, "window groups are rebuilt on restore")
@@ -239,13 +235,47 @@ fn schema_check(session: &Session) -> Check {
     Check::new("schema", Status::Ok, detail)
 }
 
+/// Whether programs could restore their own windows here. Worth knowing, not
+/// worth a warning: hyprwake does not need it, and no release of Hyprland has
+/// it yet.
+fn protocol_check(globals: std::io::Result<Vec<String>>) -> Check {
+    let detail = match globals {
+        Ok(g) if g.iter().any(|i| i == crate::wayland::SESSION_MANAGER) => {
+            "offered: programs that support it can restore their own windows".to_string()
+        }
+        Ok(_) => "not offered by this compositor; hyprwake does without".to_string(),
+        Err(e) => format!("could not ask the compositor: {e}"),
+    };
+    Check::new("session protocol", Status::Ok, detail)
+}
+
+/// The one check that explains the others: every one of them is judged
+/// against defaults when the file cannot be read.
+fn config_check(path: &Path) -> Check {
+    let shown = path.display();
+    match crate::config::read_config(path) {
+        Err(e) => Check::new(
+            "config",
+            Status::Fail,
+            format!("{shown} {e}; defaults are used instead"),
+        ),
+        Ok((_, unknown)) if !unknown.is_empty() => Check::new(
+            "config",
+            Status::Warn,
+            format!("{shown}: not settings, ignored: {}", unknown.join(", ")),
+        ),
+        Ok(_) if path.exists() => Check::new("config", Status::Ok, shown.to_string()),
+        Ok(_) => Check::new("config", Status::Ok, "no file; defaults are in use"),
+    }
+}
+
 pub fn run(
     hyprctl: &dyn HyprctlClient,
     process: &dyn ProcessInfoProvider,
     config: &Config,
     sessions_dir: &Path,
 ) -> Vec<Check> {
-    let mut checks = Vec::new();
+    let mut checks = vec![config_check(&crate::config::config_path())];
 
     // ── compositor ──
     match hyprctl.get_hyprland_version() {
@@ -265,7 +295,11 @@ pub fn run(
         Err(e) => checks.push(Check::new("hyprland", Status::Fail, format!("{e}"))),
     }
 
-    checks.push(event_socket_check(crate::autosave::event_socket_path()));
+    checks.push(event_socket_check(crate::hyprctl::socket_path(
+        ".socket2.sock",
+    )));
+
+    checks.push(protocol_check(crate::wayland::globals()));
 
     // ── launching ──
     checks.push(if config.use_uwsm() {
@@ -325,6 +359,16 @@ pub fn run(
         ));
     }
 
+    // ── adapters: one that is there and not used ──
+    let adapters = crate::adapters::find(&crate::adapters::dir(&crate::config::config_path()));
+    if !adapters.problems.is_empty() {
+        checks.push(Check::new(
+            "adapters",
+            Status::Warn,
+            format!("not used: {}", adapters.problems.join("; ")),
+        ));
+    }
+
     // ── layout replay and groups ──
     checks.push(layout_check(
         config,
@@ -360,10 +404,12 @@ pub fn run(
     }
 
     // ── live windows ──
+    let launches = crate::capture::Launches::new(config);
     match hyprctl.get_clients() {
         Ok(clients) => {
             let mut skipped_ignored = 0;
             let mut unrecoverable = Vec::new();
+            let mut not_there = Vec::new();
             let mut savable = 0;
             for client in &clients {
                 if !client.is_restorable() {
@@ -373,10 +419,14 @@ pub fn run(
                     skipped_ignored += 1;
                     continue;
                 }
-                if relaunch_argv(client, process, config).is_some() {
-                    savable += 1;
-                } else {
-                    unrecoverable.push(client.class.clone());
+                match launches.argv(client, process) {
+                    Some(argv) => {
+                        savable += 1;
+                        if !process.can_run(&argv[0]) {
+                            not_there.push(format!("{} ({})", client.class, argv[0]));
+                        }
+                    }
+                    None => unrecoverable.push(client.class.clone()),
                 }
             }
             checks.push(Check::new(
@@ -384,6 +434,19 @@ pub fn run(
                 Status::Ok,
                 format!("{savable} would be saved, {skipped_ignored} filtered out"),
             ));
+            if !not_there.is_empty() {
+                not_there.sort();
+                not_there.dedup();
+                checks.push(Check::new(
+                    "launch",
+                    Status::Warn,
+                    format!(
+                        "started by a program that cannot be found again: {}; set \
+                         [apps.<class>] binary",
+                        not_there.join(", ")
+                    ),
+                ));
+            }
             if !unrecoverable.is_empty() {
                 unrecoverable.sort();
                 unrecoverable.dedup();
@@ -411,7 +474,7 @@ pub fn run(
                 format!(
                     "'{default}' holds {} windows, saved {} ago",
                     session.clients.len(),
-                    format_age(age)
+                    crate::text::age(age)
                 ),
             ));
             checks.push(schema_check(&session));
@@ -460,7 +523,15 @@ pub fn run(
         });
     }
 
-    let service_dir = crate::service::systemd_user_dir();
+    let service_dir = crate::systemd::user_dir();
+    if crate::service::is_installed(&service_dir) && !crate::service::is_current(&service_dir) {
+        checks.push(Check::new(
+            "watcher unit",
+            Status::Warn,
+            "from an earlier version, so nothing is saved as the session stops; \
+             `hyprwake install` updates it",
+        ));
+    }
     if crate::service::is_installed(&service_dir) {
         let active = crate::service::is_active();
         checks.push(Check::new(
@@ -483,7 +554,7 @@ pub fn run(
         ));
     }
 
-    let timer_dir = crate::autosave::systemd_user_dir();
+    let timer_dir = crate::systemd::user_dir();
     if crate::autosave::is_installed(&timer_dir) {
         let active = crate::autosave::is_active();
         checks.push(Check::new(
@@ -498,16 +569,6 @@ pub fn run(
     }
 
     checks
-}
-
-fn format_age(age: chrono::Duration) -> String {
-    let secs = age.num_seconds().max(0);
-    match secs {
-        s if s < 90 => format!("{s}s"),
-        s if s < 5400 => format!("{}m", s / 60),
-        s if s < 172_800 => format!("{}h", s / 3600),
-        s => format!("{}d", s / 86_400),
-    }
 }
 
 #[cfg(test)]
@@ -770,10 +831,15 @@ mod tests {
     }
 
     #[test]
-    fn ages_are_humanised() {
-        assert_eq!(format_age(chrono::Duration::seconds(30)), "30s");
-        assert_eq!(format_age(chrono::Duration::minutes(20)), "20m");
-        assert_eq!(format_age(chrono::Duration::hours(5)), "5h");
-        assert_eq!(format_age(chrono::Duration::days(3)), "3d");
+    fn a_config_that_cannot_be_used_is_a_failure_and_a_typo_a_warning() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(config_check(&path).status, Status::Ok);
+        std::fs::write(&path, "[general]\ndebounce = 3\n").unwrap();
+        let check = config_check(&path);
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.detail.contains("general.debounce"));
+        std::fs::write(&path, "[general\n").unwrap();
+        assert_eq!(config_check(&path).status, Status::Fail);
     }
 }

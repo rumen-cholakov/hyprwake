@@ -11,10 +11,12 @@
 //! unattributed, so a sweep afterwards pairs stray windows with their saved
 //! entry by class and places them explicitly.
 
+use crate::compositor::{Action, Direction, Geometry};
 use crate::config::Config;
-use crate::hyprctl::{HyprctlClient, HyprctlError};
+use crate::hyprctl::{HyprClient, HyprctlClient, HyprctlError};
+use crate::layout::{self, ReplayOp};
 use crate::logging::log;
-use crate::lua::{lua_long_str, lua_str, shell_join};
+use crate::lua::shell_join;
 pub use crate::plan::RestorePlan;
 use crate::plan::Step;
 use crate::session::{Session, SessionClient};
@@ -25,9 +27,13 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RestoreError {
-    #[error("hyprctl error: {0}")]
+    #[error("{0}")]
     Hyprctl(#[from] HyprctlError),
-    #[error("desktop already has {0} windows open; refusing to restore over it (use --force)")]
+    #[error(
+        "the desktop already has {0} windows open, and restoring would double them. \
+         `--missing-only` opens what is not there yet, `--layout-only` puts what is there \
+         back in place, `--force` restores anyway"
+    )]
     DesktopPopulated(usize),
     #[error(
         "--topology saved restores only onto the monitors it was saved on, and {0} \
@@ -47,6 +53,8 @@ pub struct RestoreOptions {
     /// Launch only what is not already open, and leave existing windows
     /// where they are.
     pub missing_only: bool,
+    /// Launch nothing: put the windows already open back where they were.
+    pub layout_only: bool,
     /// `--topology saved`: refuse unless every saved monitor is attached,
     /// and match them by identity rather than by connector.
     pub saved_topology: bool,
@@ -67,6 +75,8 @@ pub struct RestoreReport {
     pub focus_restored: bool,
     /// Windows the session wanted that were already open.
     pub already_open: usize,
+    /// `--layout-only`: saved windows that are not open, so not placed.
+    pub not_open: usize,
     /// Workspaces whose saved split tree was rebuilt, and those where the
     /// rebuild was abandoned part way (the details say why).
     pub layouts_rebuilt: usize,
@@ -77,19 +87,29 @@ pub struct RestoreReport {
     pub details: Vec<String>,
 }
 
-pub fn restore_session(
+/// A restore that has been decided and passed every check, but not begun.
+///
+/// Split from carrying it out so a caller can act in between: what is about
+/// to be restored is worth keeping a copy of, but only once it is certain
+/// that it will be. A refused restore used to overwrite that copy.
+pub struct Prepared {
+    pub plan: RestorePlan,
+    session: Session,
+    initial: Vec<HyprClient>,
+}
+
+/// Decide a restore against the desktop as it is. Changes nothing.
+pub fn prepare(
     session: &Session,
     hyprctl: &dyn HyprctlClient,
     config: &Config,
     opts: &RestoreOptions,
-) -> Result<RestoreReport, RestoreError> {
+) -> Result<Prepared, RestoreError> {
     let initial = live_windows(hyprctl, config)?;
-    // Merging is the answer to a populated desktop, so it does not trip the
-    // guard that exists to stop one being duplicated.
-    if !opts.force
-        && !opts.missing_only
-        && !opts.dry_run
-        && initial.len() > config.general.abort_restore_above
+    // Merging with a populated desktop is the point of these two, so they
+    // do not trip the guard that exists to stop one being duplicated.
+    let merges = opts.missing_only || opts.layout_only;
+    if !opts.force && !merges && !opts.dry_run && initial.len() > config.general.abort_restore_above
     {
         log(format!(
             "restore aborted: desktop already has {} windows",
@@ -97,42 +117,71 @@ pub fn restore_session(
         ));
         return Err(RestoreError::DesktopPopulated(initial.len()));
     }
-
-    let use_uwsm = config.use_uwsm();
-    log(format!(
-        "restore: {} saved windows, launching {}{}",
-        session.clients.len(),
-        session.spawn_count() + session.browser_profiles.len(),
-        if use_uwsm { " via uwsm-app" } else { "" }
-    ));
-
-    let (plan, session) = plan_against(session, &initial, hyprctl, config, opts, use_uwsm)?;
-    if opts.dry_run {
-        return Ok(crate::plan::render(&plan, opts));
-    }
-    let report = execute(&plan, &session, hyprctl, config, opts, initial);
-    log(format!(
-        "restore done: spawned={} placed={} failed={} unmatched={}",
-        report.spawned, report.placed, report.failed, report.unmatched
-    ));
-    Ok(report)
+    let (plan, session) =
+        plan_against(session, &initial, hyprctl, config, opts, config.use_uwsm())?;
+    Ok(Prepared {
+        plan,
+        session,
+        initial,
+    })
 }
 
-/// The plan a restore would carry out right now, for `restore --dry-run
-/// --json`. Reads the desktop; changes nothing.
-pub fn plan_restore(
+impl Prepared {
+    /// What [`run`](Self::run) would do, as text.
+    pub fn render(&self, opts: &RestoreOptions) -> RestoreReport {
+        crate::plan::render(&self.plan, opts)
+    }
+
+    pub fn run(
+        self,
+        hyprctl: &dyn HyprctlClient,
+        config: &Config,
+        opts: &RestoreOptions,
+    ) -> RestoreReport {
+        log(format!(
+            "restore: {} saved windows, launching {}{}",
+            self.session.clients.len(),
+            self.plan.launches,
+            if config.use_uwsm() {
+                " via uwsm-app"
+            } else {
+                ""
+            }
+        ));
+        let report = Executor::new(
+            &self.plan,
+            &self.session,
+            hyprctl,
+            config,
+            opts,
+            self.initial,
+        )
+        .run();
+        log(format!(
+            "restore done: spawned={} placed={} failed={} unmatched={}",
+            report.spawned, report.placed, report.failed, report.unmatched
+        ));
+        report
+    }
+}
+
+pub fn restore_session(
     session: &Session,
     hyprctl: &dyn HyprctlClient,
     config: &Config,
     opts: &RestoreOptions,
-) -> Result<RestorePlan, RestoreError> {
-    let initial = live_windows(hyprctl, config)?;
-    plan_against(session, &initial, hyprctl, config, opts, config.use_uwsm()).map(|(plan, _)| plan)
+) -> Result<RestoreReport, RestoreError> {
+    let prepared = prepare(session, hyprctl, config, opts)?;
+    Ok(if opts.dry_run {
+        prepared.render(opts)
+    } else {
+        prepared.run(hyprctl, config, opts)
+    })
 }
 
 fn plan_against(
     session: &Session,
-    initial: &[crate::hyprctl::HyprClient],
+    initial: &[HyprClient],
     hyprctl: &dyn HyprctlClient,
     config: &Config,
     opts: &RestoreOptions,
@@ -160,8 +209,20 @@ fn plan_against(
     }
     // External relaunch helpers run before planning, so the plan itself
     // stays pure; their answers lead the plan, so a dry run shows them
-    // before anything it would launch.
-    let (session, asked) = relaunch_external(session, config);
+    // before anything it would launch. With nothing to launch, none is asked.
+    let (session, asked) = if opts.layout_only {
+        (session.clone(), Vec::new())
+    } else {
+        relaunch_external(session, config)
+    };
+    // An address from another run of the compositor may by now be some other
+    // window's.
+    let mut session = session;
+    if session.instance.is_none() || session.instance != hyprctl.instance() {
+        for client in &mut session.clients {
+            client.address.clear();
+        }
+    }
     let mut plan = crate::plan::plan(
         &session,
         initial,
@@ -226,55 +287,150 @@ fn relaunch_external(session: &Session, config: &Config) -> (Session, Vec<Step>)
     (session, asked)
 }
 
-/// Carry a plan out. Every dispatch, sleep and poll of a restore is here.
-fn execute(
-    plan: &RestorePlan,
-    session: &Session,
-    hyprctl: &dyn HyprctlClient,
-    config: &Config,
-    opts: &RestoreOptions,
-    initial: Vec<crate::hyprctl::HyprClient>,
-) -> RestoreReport {
-    let mut report = RestoreReport {
-        already_open: plan.already_open,
-        groups_unrestored: plan.groups_unrestored,
-        ..Default::default()
-    };
+// ── Carrying a plan out ────────────────────────────────────────────────────
 
-    // Windows already on each workspace plus those this restore has launched
-    // there, and the workspace of the last tiled launch that succeeded: the
-    // tiled-order wait is judged on what happened, not on what was planned,
-    // so a failed launch never becomes a wait for a window that will not come.
-    let mut on_workspace: HashMap<String, usize> = HashMap::new();
-    for window in &initial {
-        *on_workspace.entry(window.workspace.selector()).or_default() += 1;
+/// Where windows wait while the workspace they belong to is put together
+/// around them. Special, so nothing about it shows.
+const PARKED: &str = "special:hyprwake";
+
+/// Carries a plan out. Every dispatch, sleep and poll of a restore is here.
+struct Executor<'a> {
+    plan: &'a RestorePlan,
+    session: &'a Session,
+    hyprctl: &'a dyn HyprctlClient,
+    config: &'a Config,
+    opts: &'a RestoreOptions,
+    report: RestoreReport,
+
+    /// Windows open before the restore, until the sweep takes them as known.
+    initial: Vec<HyprClient>,
+    /// The window each saved client turned into, as far as is known.
+    paired: HashMap<usize, String>,
+    /// Those pinned down as they were launched, rather than by the sweep.
+    anchors: HashMap<usize, String>,
+
+    /// Windows already on each workspace plus those this restore has
+    /// launched there, and the workspace of the last tiled launch that
+    /// succeeded: the tiled-order wait is judged on what happened, not on
+    /// what was planned, so a failed launch never becomes a wait for a
+    /// window that will not come.
+    on_workspace: HashMap<String, usize>,
+    last_tiled: Option<String>,
+
+    /// Layout rebuilds begun, and those given up on, with why.
+    layouts_begun: Vec<String>,
+    layouts_abandoned: BTreeMap<String, String>,
+
+    /// Group rebuilds begun, and those given up on, with why.
+    groups_begun: Vec<(u32, Vec<String>)>,
+    groups_failed: BTreeMap<u32, String>,
+    /// Each group's first window, and the member that joined last: Hyprland
+    /// puts a joining window right after the focused tab, so focusing the
+    /// last one keeps the saved order.
+    group_heads: HashMap<u32, String>,
+    group_last: HashMap<u32, String>,
+
+    explained_config_manager: bool,
+    began: Instant,
+    /// Set once it is known whether someone is already using the desktop,
+    /// in which case where they are looking is left alone.
+    in_use: Option<bool>,
+}
+
+impl<'a> Executor<'a> {
+    fn new(
+        plan: &'a RestorePlan,
+        session: &'a Session,
+        hyprctl: &'a dyn HyprctlClient,
+        config: &'a Config,
+        opts: &'a RestoreOptions,
+        initial: Vec<HyprClient>,
+    ) -> Self {
+        let mut on_workspace: HashMap<String, usize> = HashMap::new();
+        for window in &initial {
+            *on_workspace.entry(window.workspace.selector()).or_default() += 1;
+        }
+        Executor {
+            plan,
+            session,
+            hyprctl,
+            config,
+            opts,
+            report: RestoreReport {
+                already_open: plan.already_open,
+                groups_unrestored: plan.groups_unrestored,
+                not_open: plan.not_open,
+                ..Default::default()
+            },
+            initial,
+            paired: HashMap::new(),
+            anchors: HashMap::new(),
+            on_workspace,
+            last_tiled: None,
+            layouts_begun: Vec::new(),
+            layouts_abandoned: BTreeMap::new(),
+            groups_begun: Vec::new(),
+            groups_failed: BTreeMap::new(),
+            group_heads: HashMap::new(),
+            group_last: HashMap::new(),
+            explained_config_manager: false,
+            began: Instant::now(),
+            in_use: None,
+        }
     }
-    let mut last_tiled: Option<String> = None;
-    let mut initial = Some(initial);
-    let mut paired: HashMap<usize, String> = HashMap::new();
-    let mut explained_config_manager = false;
-    // Layout rebuilds: the window each launched client turned into, the
-    // workspaces begun, and those given up on, with why.
-    let mut anchors: HashMap<usize, String> = HashMap::new();
-    let mut begun: Vec<String> = Vec::new();
-    let mut abandoned: BTreeMap<String, String> = BTreeMap::new();
-    // Group rebuilds: each group's first window, and groups given up on.
-    let mut group_heads: HashMap<u32, String> = HashMap::new();
-    // The member that joined last: Hyprland puts a joining window right after
-    // the focused tab, so focusing the last one keeps the saved order.
-    let mut group_last: HashMap<u32, String> = HashMap::new();
-    let mut groups_begun: Vec<(u32, Vec<String>)> = Vec::new();
-    let mut groups_failed: BTreeMap<u32, String> = BTreeMap::new();
 
-    for step in &plan.steps {
+    fn run(mut self) -> RestoreReport {
+        for step in &self.plan.steps {
+            self.step(step);
+        }
+        self.sum_up_groups();
+        self.sum_up_layouts();
+        self.report
+    }
+
+    fn step(&mut self, step: &Step) {
         match step {
+            Step::ExternalRelaunch {
+                class,
+                provider,
+                rejected,
+                ..
+            } => self.external(class, provider, rejected.as_deref()),
+            Step::AlreadyOpen {
+                client,
+                class,
+                address,
+            } => {
+                // Known now, so focus can still find it at the end.
+                self.paired.insert(*client, address.clone());
+                self.detail(|| format!("already open: {class}"));
+            }
+            Step::Place {
+                client,
+                class,
+                address,
+                calls,
+            } => {
+                self.paired.insert(*client, address.clone());
+                let workspace = &self.session.clients[*client].workspace;
+                self.place(class, &workspace.selector(), calls);
+            }
+            Step::Spawn {
+                class,
+                workspace,
+                tiled,
+                wait_for_previous,
+                call,
+                ..
+            } => self.spawn(class, workspace, *tiled, *wait_for_previous, call),
+            Step::SpawnProfile { name, call, .. } => self.spawn_profile(name, call),
             Step::LayoutBegin {
                 workspace,
                 kind,
                 windows,
                 confidence,
             } => {
-                begun.push(workspace.clone());
+                self.layouts_begun.push(workspace.clone());
                 log(format!(
                     "layout: rebuilding workspace {workspace}, a {kind} tree of {windows} \
                      windows at confidence {confidence:.2}"
@@ -286,246 +442,22 @@ fn execute(
                 workspace,
                 call,
                 ..
-            } => {
-                let known: HashSet<String> = live_windows(hyprctl, config)
-                    .map(|ws| ws.into_iter().map(|w| w.address).collect())
-                    .unwrap_or_default();
-                match hyprctl.dispatch(call) {
-                    Ok(()) => {
-                        report.spawned += 1;
-                        if opts.verbose {
-                            report.details.push(format!("spawn {class} → {workspace}"));
-                        }
-                        if !abandoned.contains_key(workspace) {
-                            match wait_for_new(hyprctl, config, workspace, &known) {
-                                Some(address) => {
-                                    anchors.insert(*client, address);
-                                }
-                                None => abandon(
-                                    &mut abandoned,
-                                    workspace,
-                                    format!("{class} did not appear on it in time"),
-                                ),
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        report.failed += 1;
-                        report.details.push(format!("FAIL spawn {class}: {e}"));
-                        log(format!("spawn failed for {class}: {e}"));
-                        abandon(
-                            &mut abandoned,
-                            workspace,
-                            format!("launching {class} failed"),
-                        );
-                    }
-                }
-            }
+            } => self.layout_spawn(*client, class, workspace, call),
             Step::LayoutMessage {
                 workspace,
                 focus,
                 class,
                 message,
                 call,
-            } => {
-                if abandoned.contains_key(workspace) {
-                    continue;
-                }
-                let Some(address) = anchors.get(focus) else {
-                    abandon(
-                        &mut abandoned,
-                        workspace,
-                        format!("the {class} window to {message} from is missing"),
-                    );
-                    continue;
-                };
-                let focus_call = format!(
-                    "hl.dsp.focus({{ window = {} }})",
-                    lua_str(&format!("address:{address}"))
-                );
-                if let Err(e) = hyprctl
-                    .dispatch(&focus_call)
-                    .and_then(|()| hyprctl.dispatch(call))
-                {
-                    abandon(
-                        &mut abandoned,
-                        workspace,
-                        format!("\"{message}\" was refused: {e}"),
-                    );
-                }
-            }
-            Step::LayoutSkipped { workspace, reason } => {
-                let msg = format!("layout: workspace {workspace} not rebuilt: {reason}");
-                log(msg.clone());
-                if opts.verbose {
-                    report.details.push(msg);
-                }
-            }
-            Step::ExternalRelaunch {
-                class,
-                provider,
-                rejected,
-                ..
-            } => match rejected {
-                Some(why) => {
-                    let msg =
-                        format!("external {provider} for {class}: {why}; launched the saved argv");
-                    log(msg.clone());
-                    report.details.push(msg);
-                }
-                None => {
-                    log(format!("external {provider} relaunched {class}"));
-                    if opts.verbose {
-                        report
-                            .details
-                            .push(format!("external {provider} relaunched {class}"));
-                    }
-                }
-            },
-            Step::AlreadyOpen {
-                client,
-                class,
-                address,
-            } => {
-                // Known now, so focus can still find it at the end.
-                paired.insert(*client, address.clone());
-                if opts.verbose {
-                    report.details.push(format!("already open: {class}"));
-                }
-            }
-            Step::Spawn {
-                class,
-                workspace,
-                tiled,
-                wait_for_previous,
-                call,
-                ..
-            } => {
-                if *tiled
-                    && *wait_for_previous
-                    && config.general.tiled_map_timeout_ms > 0
-                    && last_tiled.as_deref() == Some(workspace.as_str())
-                {
-                    let want = on_workspace.get(workspace).copied().unwrap_or(0);
-                    if !wait_for_map(hyprctl, config, workspace, want) {
-                        log(format!(
-                            "tiled order: a window on {workspace} did not map within {}ms; \
-                             launching the next anyway, so this pair may come back swapped",
-                            config.general.tiled_map_timeout_ms
-                        ));
-                        report.details.push(format!(
-                            "order not guaranteed on workspace {workspace}: previous window did not map in time"
-                        ));
-                    }
-                }
-                match hyprctl.dispatch(call) {
-                    Ok(()) => {
-                        report.spawned += 1;
-                        if *tiled {
-                            *on_workspace.entry(workspace.clone()).or_default() += 1;
-                            last_tiled = Some(workspace.clone());
-                        }
-                        if opts.verbose {
-                            report.details.push(format!("spawn {class} → {workspace}"));
-                        }
-                    }
-                    Err(e) => {
-                        report.failed += 1;
-                        report.details.push(format!("FAIL spawn {class}: {e}"));
-                        log(format!("spawn failed for {class}: {e}"));
-                        // Every restore call is a Lua dispatcher. A Hyprland
-                        // on a legacy hyprland.conf rejects all of them, and a
-                        // failure per window hides that there is one cause.
-                        if !explained_config_manager && e.to_string().contains("Invalid dispatcher")
-                        {
-                            explained_config_manager = true;
-                            let msg = "this Hyprland is not running the Lua config manager, which \
-                                       every restore call needs: Hyprland 0.55 or later with a \
-                                       hyprland.lua config. Nothing launched is at fault.";
-                            report.details.push(msg.to_string());
-                            log(msg);
-                        }
-                    }
-                }
-                sleep(Duration::from_millis(config.general.spawn_stagger_ms));
-            }
-            Step::SpawnProfile { name, call, .. } => {
-                match hyprctl.dispatch(call) {
-                    Ok(()) => report.spawned += 1,
-                    Err(e) => {
-                        report.failed += 1;
-                        report.details.push(format!("FAIL profile {name}: {e}"));
-                    }
-                }
-                sleep(Duration::from_millis(config.general.spawn_stagger_ms));
-            }
-            Step::Sweep { expect } => {
-                // Windows a layout rebuild already pinned down are paired, not
-                // swept: the sweep could hand them to another saved entry of
-                // the same class.
-                let mut seen: HashSet<String> = initial
-                    .take()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|c| c.address)
-                    .collect();
-                seen.extend(anchors.values().cloned());
-                paired.extend(anchors.iter().map(|(i, a)| (*i, a.clone())));
-                let expect: Vec<usize> = expect
-                    .iter()
-                    .copied()
-                    .filter(|i| !anchors.contains_key(i))
-                    .collect();
-                // Place windows where the plan put them, which is where they
-                // were saved unless their monitor changed.
-                let mut placed = session.clone();
-                for (index, geometry) in &plan.geometry {
-                    placed.clients[*index] =
-                        crate::plan::with_geometry(&session.clients[*index], Some(geometry));
-                }
-                paired.extend(sweep(
-                    &placed,
-                    &expect,
-                    hyprctl,
-                    config,
-                    opts,
-                    seen,
-                    &mut report,
-                ));
-            }
-            Step::MoveWorkspace {
-                workspace,
-                monitor,
-                call,
-                reason,
-            } => {
-                if let Some(reason) = reason {
-                    log(format!("workspace {workspace} → {monitor}: {reason}"));
-                }
-                match hyprctl.dispatch(call) {
-                    Ok(()) => {
-                        report.monitors_placed += 1;
-                        if opts.verbose {
-                            report.details.push(match reason {
-                                Some(reason) => {
-                                    format!("workspace {workspace} → {monitor}: {reason}")
-                                }
-                                None => format!("workspace {workspace} → {monitor}"),
-                            });
-                        }
-                    }
-                    Err(e) => log(format!("workspace {workspace} → {monitor} failed: {e}")),
-                }
-            }
-            Step::MonitorMissing { workspace, monitor } => {
-                let msg = Step::monitor_missing_note(workspace, monitor);
-                log(msg.clone());
-                if opts.verbose {
-                    report.details.push(msg);
-                }
-            }
+            } => self.layout_message(workspace, *focus, class, message, call),
+            Step::LayoutSkipped { workspace, reason } => self.note(format!(
+                "layout: workspace {workspace} not rebuilt: {reason}"
+            )),
+            Step::Arrange {
+                workspace, kind, ..
+            } => self.arrange(workspace, kind),
             Step::GroupBegin { group, classes, .. } => {
-                groups_begun.push((*group, classes.clone()));
+                self.groups_begun.push((*group, classes.clone()));
             }
             Step::GroupSpawn {
                 group,
@@ -535,331 +467,783 @@ fn execute(
                 first,
                 call,
                 ..
+            } => self.group_spawn(*group, *client, class, workspace, *first, call),
+            Step::Regroup {
+                group,
+                workspace,
+                clients,
+                classes,
             } => {
-                let failed = groups_failed.contains_key(group);
-                // Each later member must open while the group has focus.
-                if !*first && !failed {
-                    if let Err(why) =
-                        focus_group(hyprctl, config, &group_last[group], &group_heads[group])
-                    {
-                        groups_failed.insert(*group, why);
-                    }
-                }
-                let known: HashSet<String> = live_windows(hyprctl, config)
-                    .map(|ws| ws.into_iter().map(|w| w.address).collect())
-                    .unwrap_or_default();
-                match hyprctl.dispatch(call) {
-                    Ok(()) => {
-                        report.spawned += 1;
-                        *on_workspace.entry(workspace.clone()).or_default() += 1;
-                        last_tiled = Some(workspace.clone());
-                        if opts.verbose {
-                            report.details.push(format!("spawn {class} → {workspace}"));
-                        }
-                    }
-                    Err(e) => {
-                        report.failed += 1;
-                        report.details.push(format!("FAIL spawn {class}: {e}"));
-                        groups_failed
-                            .entry(*group)
-                            .or_insert_with(|| format!("launching {class} failed"));
-                        continue;
-                    }
-                }
-                if groups_failed.contains_key(group) {
-                    continue;
-                }
-                let Some(address) = wait_for_new(hyprctl, config, workspace, &known) else {
-                    groups_failed.insert(*group, format!("{class} did not appear in time"));
-                    continue;
-                };
-                anchors.insert(*client, address.clone());
-                group_last.insert(*group, address.clone());
-                if *first {
-                    let call = format!(
-                        "hl.dsp.group.toggle({{ window = {} }})",
-                        lua_str(&format!("address:{address}"))
-                    );
-                    match hyprctl.dispatch(&call) {
-                        Ok(()) => {
-                            group_heads.insert(*group, address);
-                        }
-                        Err(e) => {
-                            groups_failed
-                                .insert(*group, format!("making {class} a group failed: {e}"));
-                        }
-                    }
-                } else if !in_group(hyprctl, config, &address, &group_heads[group]) {
-                    groups_failed.insert(
-                        *group,
-                        format!(
-                            "{class} opened beside the group, not in it — focus may have moved \
-                             to a window that mapped late, or group:auto_group is off"
-                        ),
-                    );
+                self.groups_begun.push((*group, classes.clone()));
+                if let Err(why) = self.regroup(workspace, clients) {
+                    self.groups_failed.insert(*group, why);
                 }
             }
             Step::GroupUnrestored {
                 group,
                 classes,
                 reason,
-            } => {
-                let msg = Step::group_note(*group, classes, reason);
-                log(msg.clone());
-                if opts.verbose {
-                    report.details.push(msg);
-                }
+            } => self.note(Step::group_note(*group, classes, reason)),
+            Step::Sweep { expect } => self.sweep(expect),
+            Step::MoveWorkspace {
+                workspace,
+                monitor,
+                call,
+                reason,
+            } => self.move_workspace(workspace, monitor, call, reason.as_deref()),
+            Step::MonitorMissing { workspace, monitor } => {
+                self.note(Step::monitor_missing_note(workspace, monitor))
             }
-            Step::Focus { call } => focus(hyprctl, call, &mut report),
+            Step::Focus { call } => self.focus(call),
             Step::FocusWindow { client } => {
-                if let Some(address) = paired.get(client) {
-                    let call = format!(
-                        "hl.dsp.focus({{ window = {} }})",
-                        lua_str(&format!("address:{address}"))
-                    );
-                    focus(hyprctl, &call, &mut report);
+                if let Some(address) = self.paired.get(client).cloned() {
+                    self.focus(&Action::FocusWindow(address));
                 }
             }
         }
     }
 
-    for (group, classes) in &groups_begun {
-        match groups_failed.get(group) {
-            Some(why) => {
-                report.groups_unrestored += 1;
-                let msg =
-                    Step::group_note(*group, classes, &format!("rebuilding it failed: {why}"));
-                log(msg.clone());
-                report.details.push(msg);
-            }
-            None => {
-                report.groups_regrouped += 1;
-                log(format!("group {group} rebuilt: {}", classes.join(", ")));
-                if opts.verbose {
-                    report
-                        .details
-                        .push(format!("group {group} rebuilt: {}", classes.join(", ")));
-                }
-            }
+    // ── reporting ──
+
+    /// Said with `--verbose` only.
+    fn detail(&mut self, line: impl FnOnce() -> String) {
+        if self.opts.verbose {
+            self.report.details.push(line());
         }
     }
 
-    for workspace in &begun {
-        match abandoned.get(workspace) {
-            Some(why) => {
-                report.layouts_abandoned += 1;
-                report.details.push(format!(
-                    "layout on workspace {workspace} not rebuilt: {why}; its other windows \
-                     were launched without it"
+    /// Logged always, said with `--verbose`.
+    fn note(&mut self, line: String) {
+        log(&line);
+        self.detail(|| line);
+    }
+
+    /// Logged and said.
+    fn announce(&mut self, line: String) {
+        log(&line);
+        self.report.details.push(line);
+    }
+
+    // ── what the desktop looks like ──
+
+    fn windows(&self) -> Vec<HyprClient> {
+        live_windows(self.hyprctl, self.config).unwrap_or_default()
+    }
+
+    fn addresses(&self) -> HashSet<String> {
+        self.windows().into_iter().map(|w| w.address).collect()
+    }
+
+    /// Where the plan puts a saved window: where it was saved, unless its
+    /// monitor changed.
+    fn target(&self, client: usize) -> SessionClient {
+        crate::plan::with_geometry(
+            &self.session.clients[client],
+            self.plan.geometry.get(&client),
+        )
+    }
+
+    // ── launching ──
+
+    fn external(&mut self, class: &str, provider: &str, rejected: Option<&str>) {
+        match rejected {
+            Some(why) => self.announce(format!(
+                "external {provider} for {class}: {why}; launched the saved argv"
+            )),
+            None => self.note(format!("external {provider} relaunched {class}")),
+        }
+    }
+
+    fn launched(&mut self, class: &str, workspace: &str) {
+        self.report.spawned += 1;
+        self.detail(|| format!("spawn {class} → {workspace}"));
+    }
+
+    fn launch_failed(&mut self, class: &str, e: &HyprctlError) {
+        self.report.failed += 1;
+        self.report.details.push(format!("FAIL spawn {class}: {e}"));
+        log(format!("spawn failed for {class}: {e}"));
+        // Every restore call is a Lua dispatcher. A Hyprland on a legacy
+        // hyprland.conf rejects all of them, and a failure per window hides
+        // that there is one cause.
+        if !self.explained_config_manager && e.to_string().contains("Invalid dispatcher") {
+            self.explained_config_manager = true;
+            self.announce(
+                "this Hyprland is not running the Lua config manager, which every restore call \
+                 needs: Hyprland 0.55 or later with a hyprland.lua config. Nothing launched is \
+                 at fault."
+                    .to_string(),
+            );
+        }
+    }
+
+    /// Before a launch that waits for nothing else: some room after the one
+    /// before it.
+    fn stagger(&mut self) {
+        if self.report.spawned + self.report.failed > 0 {
+            sleep(Duration::from_millis(self.config.general.spawn_stagger_ms));
+        }
+    }
+
+    fn spawn(
+        &mut self,
+        class: &str,
+        workspace: &str,
+        tiled: bool,
+        wait_for_previous: bool,
+        call: &Action,
+    ) {
+        let timeout = self.config.general.tiled_map_timeout_ms;
+        if tiled
+            && wait_for_previous
+            && timeout > 0
+            && self.last_tiled.as_deref() == Some(workspace)
+        {
+            let want = self.on_workspace.get(workspace).copied().unwrap_or(0);
+            if !self.wait_for_map(workspace, want) {
+                log(format!(
+                    "tiled order: a window on {workspace} did not map within {timeout}ms; \
+                     launching the next anyway, so this pair may come back swapped"
+                ));
+                self.report.details.push(format!(
+                    "order not guaranteed on workspace {workspace}: previous window did not map \
+                     in time"
                 ));
             }
-            None => {
-                report.layouts_rebuilt += 1;
-                if opts.verbose {
-                    report
-                        .details
-                        .push(format!("layout on workspace {workspace} rebuilt"));
+        } else {
+            self.stagger();
+        }
+        match self.hyprctl.perform(call) {
+            Ok(()) => {
+                if tiled {
+                    *self.on_workspace.entry(workspace.to_string()).or_default() += 1;
+                    self.last_tiled = Some(workspace.to_string());
+                }
+                self.launched(class, workspace);
+            }
+            Err(e) => self.launch_failed(class, &e),
+        }
+    }
+
+    fn spawn_profile(&mut self, name: &str, call: &Action) {
+        self.stagger();
+        match self.hyprctl.perform(call) {
+            Ok(()) => self.report.spawned += 1,
+            Err(e) => {
+                self.report.failed += 1;
+                self.report
+                    .details
+                    .push(format!("FAIL profile {name}: {e}"));
+            }
+        }
+    }
+
+    // ── layouts, as windows are launched ──
+
+    /// Give up rebuilding a workspace's tree, keeping the first reason.
+    fn abandon(&mut self, workspace: &str, why: String) {
+        self.layouts_abandoned
+            .entry(workspace.to_string())
+            .or_insert_with(|| {
+                log(format!("layout: workspace {workspace}: {why}"));
+                why
+            });
+    }
+
+    fn layout_spawn(&mut self, client: usize, class: &str, workspace: &str, call: &Action) {
+        let known = self.addresses();
+        if let Err(e) = self.hyprctl.perform(call) {
+            self.launch_failed(class, &e);
+            self.abandon(workspace, format!("launching {class} failed"));
+            return;
+        }
+        self.launched(class, workspace);
+        if self.layouts_abandoned.contains_key(workspace) {
+            return;
+        }
+        match self.wait_for_new(workspace, &known) {
+            Some(address) => {
+                self.anchors.insert(client, address);
+            }
+            None => self.abandon(workspace, format!("{class} did not appear on it in time")),
+        }
+    }
+
+    fn layout_message(
+        &mut self,
+        workspace: &str,
+        focus: usize,
+        class: &str,
+        message: &str,
+        call: &Action,
+    ) {
+        if self.layouts_abandoned.contains_key(workspace) {
+            return;
+        }
+        let Some(address) = self.anchors.get(&focus) else {
+            self.abandon(
+                workspace,
+                format!("the {class} window to {message} from is missing"),
+            );
+            return;
+        };
+        let sent = self
+            .hyprctl
+            .perform(&Action::FocusWindow(address.clone()))
+            .and_then(|()| self.hyprctl.perform(call));
+        if let Err(e) = sent {
+            self.abandon(workspace, format!("\"{message}\" was refused: {e}"));
+        }
+    }
+
+    fn sum_up_layouts(&mut self) {
+        for workspace in std::mem::take(&mut self.layouts_begun) {
+            match self.layouts_abandoned.get(&workspace) {
+                Some(why) => {
+                    self.report.layouts_abandoned += 1;
+                    self.report.details.push(format!(
+                        "layout on workspace {workspace} not rebuilt: {why}; its windows are \
+                         there, tiled as they came"
+                    ));
+                }
+                None => {
+                    self.report.layouts_rebuilt += 1;
+                    self.detail(|| format!("layout on workspace {workspace} rebuilt"));
                 }
             }
         }
     }
-    report
-}
 
-/// Focus the group at its member `tab`, and check the focus held: a window
-/// that maps late can take it, and a member launched then would open beside
-/// the group instead of in it. `head` is the group's first window.
-fn focus_group(
-    hyprctl: &dyn HyprctlClient,
-    config: &Config,
-    tab: &str,
-    head: &str,
-) -> Result<(), String> {
-    let call = format!(
-        "hl.dsp.focus({{ window = {} }})",
-        lua_str(&format!("address:{tab}"))
-    );
-    for _ in 0..2 {
-        hyprctl
-            .dispatch(&call)
-            .map_err(|e| format!("focusing the group failed: {e}"))?;
-        let focused = live_windows(hyprctl, config)
-            .ok()
-            .and_then(|ws| ws.into_iter().find(|w| w.focus_history_id == 0));
-        if focused.is_some_and(|w| w.address == head || w.grouped.iter().any(|a| a == head)) {
-            return Ok(());
+    // ── layouts, from windows already there ──
+
+    /// Rebuild a workspace's saved tree out of windows that are open.
+    ///
+    /// All but the tree's first window are parked out of sight, and come
+    /// back one at a time through the same steps a launched rebuild takes:
+    /// Hyprland places a window that is moved in as it places one that maps.
+    /// The first stays, so the workspace does too, on its monitor.
+    fn arrange(&mut self, workspace: &str, kind: &str) {
+        let Some(tree) = self
+            .session
+            .workspaces
+            .iter()
+            .find(|w| w.workspace.selector() == workspace)
+            .and_then(|w| w.layout.as_ref())
+        else {
+            return;
+        };
+        if self.in_use() {
+            return self.note(format!(
+                "layout: workspace {workspace} not rebuilt: the desktop is in use"
+            ));
+        }
+        let leaves = layout::leaves(tree);
+        let mut members: HashMap<usize, String> = HashMap::new();
+        for &leaf in &leaves {
+            match self.paired.get(&leaf) {
+                Some(address) => {
+                    members.insert(leaf, address.clone());
+                }
+                None => {
+                    return self.note(format!(
+                        "layout: workspace {workspace} not rebuilt: its {} window is not open",
+                        self.session.clients[leaf].class
+                    ))
+                }
+            }
+        }
+        let here: Vec<HyprClient> = self
+            .windows()
+            .into_iter()
+            .filter(|w| w.workspace.selector() == workspace && !w.floating)
+            .collect();
+        let expected = |w: &HyprClient| members.values().any(|a| *a == w.address);
+        if here.len() != leaves.len() || !here.iter().all(expected) {
+            return self.note(format!(
+                "layout: workspace {workspace} not rebuilt: other windows are tiled on it"
+            ));
+        }
+
+        if here.iter().any(|w| w.fullscreen > 0) {
+            return self.note(format!(
+                "layout: workspace {workspace} not rebuilt: one of its windows is fullscreen"
+            ));
+        }
+
+        // Already as it was: nothing to do, and nothing to see.
+        let opts = layout::LayoutOptions::read(self.hyprctl);
+        let rects: Vec<(usize, layout::Rect)> = leaves
+            .iter()
+            .filter_map(|leaf| {
+                let w = here.iter().find(|w| w.address == members[leaf])?;
+                Some((*leaf, layout::Rect::new(w.at, w.size)))
+            })
+            .collect();
+        if layout::infer(&rects, &opts).is_some_and(|now| layout::same(tree, &now.tree, 0.01)) {
+            return self.detail(|| format!("layout on workspace {workspace} already as saved"));
+        }
+
+        self.layouts_begun.push(workspace.to_string());
+        log(format!(
+            "layout: rearranging workspace {workspace} into a {kind} tree of {} windows",
+            leaves.len()
+        ));
+        if let Err(e) = self.rearrange(workspace, kind, tree, &members) {
+            // Whatever is still parked belongs on the workspace.
+            for address in members.values() {
+                let _ = self.hyprctl.perform(&Action::SendToWorkspace {
+                    window: address.clone(),
+                    workspace: workspace.to_string(),
+                });
+            }
+            self.abandon(workspace, format!("a step was refused: {e}"));
         }
     }
-    Err("focus would not stay on the group; another window kept taking it".into())
-}
 
-/// Whether the window at `address` is in the group whose first window is
-/// `head`.
-fn in_group(hyprctl: &dyn HyprctlClient, config: &Config, address: &str, head: &str) -> bool {
-    live_windows(hyprctl, config).is_ok_and(|ws| {
-        ws.iter()
+    fn rearrange(
+        &self,
+        workspace: &str,
+        kind: &str,
+        tree: &crate::session::LayoutNode,
+        members: &HashMap<usize, String>,
+    ) -> Result<(), HyprctlError> {
+        let send = |leaf: &usize, to: &str| {
+            self.hyprctl.perform(&Action::SendToWorkspace {
+                window: members[leaf].clone(),
+                workspace: to.to_string(),
+            })
+        };
+        let ops = layout::replay(tree, kind);
+        let mut arriving = ops.iter().filter_map(|op| match op {
+            ReplayOp::Spawn(leaf) => Some(leaf),
+            ReplayOp::Message { .. } => None,
+        });
+        let first = arriving.next();
+        for leaf in arriving {
+            send(leaf, PARKED)?;
+        }
+        for op in &ops {
+            match op {
+                ReplayOp::Spawn(leaf) if Some(leaf) == first => {}
+                ReplayOp::Spawn(leaf) => send(leaf, workspace)?,
+                ReplayOp::Message { focus, message } => {
+                    self.hyprctl
+                        .perform(&Action::FocusWindow(members[focus].clone()))?;
+                    self.hyprctl.perform(&Action::Layout(message.clone()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ── groups ──
+
+    fn group_spawn(
+        &mut self,
+        group: u32,
+        client: usize,
+        class: &str,
+        workspace: &str,
+        first: bool,
+        call: &Action,
+    ) {
+        // Each later member must open while the group has focus.
+        if !first && !self.groups_failed.contains_key(&group) {
+            if let Err(why) = self.focus_group(&self.group_last[&group], &self.group_heads[&group])
+            {
+                self.groups_failed.insert(group, why);
+            }
+        }
+        let known = self.addresses();
+        if let Err(e) = self.hyprctl.perform(call) {
+            self.report.failed += 1;
+            self.report.details.push(format!("FAIL spawn {class}: {e}"));
+            self.groups_failed
+                .entry(group)
+                .or_insert_with(|| format!("launching {class} failed"));
+            return;
+        }
+        *self.on_workspace.entry(workspace.to_string()).or_default() += 1;
+        self.last_tiled = Some(workspace.to_string());
+        self.launched(class, workspace);
+        if self.groups_failed.contains_key(&group) {
+            return;
+        }
+        let Some(address) = self.wait_for_new(workspace, &known) else {
+            self.groups_failed
+                .insert(group, format!("{class} did not appear in time"));
+            return;
+        };
+        self.anchors.insert(client, address.clone());
+        self.group_last.insert(group, address.clone());
+        if first {
+            match self.hyprctl.perform(&Action::ToggleGroup {
+                window: address.clone(),
+            }) {
+                Ok(()) => {
+                    self.group_heads.insert(group, address);
+                }
+                Err(e) => {
+                    self.groups_failed
+                        .insert(group, format!("making {class} a group failed: {e}"));
+                }
+            }
+        } else if !self.in_group(&address, &self.group_heads[&group]) {
+            self.groups_failed.insert(
+                group,
+                format!(
+                    "{class} opened beside the group, not in it — focus may have moved to a \
+                     window that mapped late, or group:auto_group is off"
+                ),
+            );
+        }
+    }
+
+    /// Put windows that are open into one group, tabs in the order given.
+    ///
+    /// A window joins the group *beside* it, so each is taken off the
+    /// workspace and brought back next to the focused group first; which
+    /// side it lands on depends on the shape of the space, so every side is
+    /// tried and membership checked.
+    fn regroup(&self, workspace: &str, clients: &[usize]) -> Result<(), String> {
+        let class = |c: &usize| &self.session.clients[*c].class;
+        let mut members = Vec::new();
+        for c in clients {
+            let address = self
+                .paired
+                .get(c)
+                .ok_or_else(|| format!("its {} window is not open", class(c)))?;
+            members.push((class(c), address.clone()));
+        }
+        let live = self.windows();
+        let window = |address: &str| live.iter().find(|w| w.address == address);
+        let (_, head) = &members[0];
+        let tabs = window(head).map(|w| w.grouped.clone()).unwrap_or_default();
+        if tabs.iter().eq(members.iter().map(|(_, a)| a)) {
+            return Ok(());
+        }
+        // Another group's member, or this group in another order: start from
+        // windows that are in none.
+        for (_, address) in &members {
+            if window(address).is_some_and(|w| !w.grouped.is_empty()) {
+                return Err(
+                    "some of its windows are already grouped differently, and taking that \
+                     group apart is left to you"
+                        .into(),
+                );
+            }
+        }
+        let ask = |action: Action| self.hyprctl.perform(&action).map_err(|e| e.to_string());
+        let send = |address: &str, to: &str| {
+            ask(Action::SendToWorkspace {
+                window: address.to_string(),
+                workspace: to.to_string(),
+            })
+        };
+        ask(Action::ToggleGroup {
+            window: head.clone(),
+        })?;
+        for pair in members.windows(2) {
+            let [(_, last), (class, address)] = pair else {
+                continue;
+            };
+            send(address, PARKED)?;
+            let joined = self.focus_group(last, head).and_then(|()| {
+                send(address, workspace)?;
+                // With group:auto_group a window moved in may join by itself.
+                for side in Direction::ALL {
+                    if self.in_group(address, head) {
+                        return Ok(());
+                    }
+                    let _ = self.hyprctl.perform(&Action::JoinGroup {
+                        window: address.clone(),
+                        side,
+                    });
+                }
+                if self.in_group(address, head) {
+                    Ok(())
+                } else {
+                    Err(format!("{class} would not join it from any side"))
+                }
+            });
+            if let Err(why) = joined {
+                let _ = send(address, workspace);
+                return Err(why);
+            }
+        }
+        Ok(())
+    }
+
+    /// Focus the group at its member `tab`, and check the focus held: a
+    /// window that maps late can take it, and a member launched then would
+    /// open beside the group instead of in it. `head` is the group's first
+    /// window.
+    fn focus_group(&self, tab: &str, head: &str) -> Result<(), String> {
+        for _ in 0..2 {
+            self.hyprctl
+                .perform(&Action::FocusWindow(tab.to_string()))
+                .map_err(|e| format!("focusing the group failed: {e}"))?;
+            let focused = self.windows().into_iter().find(|w| w.focus_history_id == 0);
+            if focused.is_some_and(|w| w.address == head || w.grouped.iter().any(|a| a == head)) {
+                return Ok(());
+            }
+        }
+        Err("focus would not stay on the group; another window kept taking it".into())
+    }
+
+    /// Whether the window at `address` is in the group whose first window is
+    /// `head`.
+    fn in_group(&self, address: &str, head: &str) -> bool {
+        self.windows()
+            .iter()
             .any(|w| w.address == address && w.grouped.iter().any(|a| a == head))
-    })
+    }
+
+    fn sum_up_groups(&mut self) {
+        for (group, classes) in std::mem::take(&mut self.groups_begun) {
+            match self.groups_failed.get(&group) {
+                Some(why) => {
+                    self.report.groups_unrestored += 1;
+                    let why = format!("rebuilding it failed: {why}");
+                    self.announce(Step::group_note(group, &classes, &why));
+                }
+                None => {
+                    self.report.groups_regrouped += 1;
+                    self.note(format!("group {group} rebuilt: {}", classes.join(", ")));
+                }
+            }
+        }
+    }
+
+    // ── placing ──
+
+    /// Send what puts one window where it was, and count how it went.
+    fn place(&mut self, class: &str, workspace: &str, calls: &[Action]) {
+        let mut ok = true;
+        for call in calls {
+            if let Err(e) = self.hyprctl.perform(call) {
+                ok = false;
+                self.note(format!("FAIL place {class}: {e}"));
+            }
+        }
+        if ok {
+            self.report.placed += 1;
+            self.detail(|| format!("place {class} → {workspace}"));
+        } else {
+            self.report.failed += 1;
+        }
+    }
+
+    /// Pair windows that appeared after the launches with their saved
+    /// entries, and place the ones the launch rules could not reach.
+    fn sweep(&mut self, expect: &[usize]) {
+        // Windows a layout or group rebuild already pinned down are paired,
+        // not swept: the sweep could hand them to another saved entry of the
+        // same class.
+        let mut seen: HashSet<String> = std::mem::take(&mut self.initial)
+            .into_iter()
+            .map(|c| c.address)
+            .collect();
+        seen.extend(self.anchors.values().cloned());
+        self.paired
+            .extend(self.anchors.iter().map(|(i, a)| (*i, a.clone())));
+
+        let mut pending: Vec<(usize, SessionClient)> = expect
+            .iter()
+            .filter(|i| !self.anchors.contains_key(i))
+            .map(|&i| (i, self.target(i)))
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(self.config.general.sweep_timeout_secs);
+        let poll = Duration::from_millis(self.config.general.sweep_poll_ms);
+
+        while !pending.is_empty() && Instant::now() < deadline {
+            sleep(poll);
+            let now = match live_windows(self.hyprctl, self.config) {
+                Ok(w) => w,
+                Err(e) => {
+                    log(format!("sweep: query failed: {e}"));
+                    continue;
+                }
+            };
+            for window in now {
+                if seen.contains(&window.address) {
+                    continue;
+                }
+                let candidates: Vec<&SessionClient> = pending.iter().map(|(_, c)| c).collect();
+                let Some((at, basis)) = crate::matching::best(&candidates, &window) else {
+                    continue;
+                };
+                let (index, saved) = pending.remove(at);
+                seen.insert(window.address.clone());
+                self.paired.insert(index, window.address.clone());
+                self.note(format!(
+                    "paired {} → {} ({basis})",
+                    saved.class, window.address
+                ));
+                if basis.tied > 0 {
+                    self.report.guessed += 1;
+                }
+                if needs_placement(&saved, &window) {
+                    let calls = placement(&saved, &window.address);
+                    self.place(&saved.class, &saved.workspace.selector(), &calls);
+                }
+            }
+        }
+        self.report.unmatched = pending.len();
+        for (_, saved) in &pending {
+            log(format!(
+                "never appeared: {} for workspace {}",
+                saved.class,
+                saved.workspace.selector()
+            ));
+        }
+    }
+
+    fn move_workspace(
+        &mut self,
+        workspace: &str,
+        monitor: &str,
+        call: &Action,
+        reason: Option<&str>,
+    ) {
+        let why = reason.map(|r| format!(": {r}")).unwrap_or_default();
+        if reason.is_some() {
+            log(format!("workspace {workspace} → {monitor}{why}"));
+        }
+        match self.hyprctl.perform(call) {
+            Ok(()) => {
+                self.report.monitors_placed += 1;
+                self.detail(|| format!("workspace {workspace} → {monitor}{why}"));
+            }
+            Err(e) => log(format!("workspace {workspace} → {monitor} failed: {e}")),
+        }
+    }
+
+    // ── focus ──
+
+    fn focus(&mut self, call: &Action) {
+        if self.in_use() {
+            return;
+        }
+        match self.hyprctl.perform(call) {
+            Ok(()) => self.report.focus_restored = true,
+            Err(e) => log(format!("focus: {e}")),
+        }
+    }
+
+    /// Whether someone started working while the restore ran.
+    ///
+    /// The sweep waits up to `sweep_timeout_secs` for a window that may never
+    /// come, and focus is put back after it. By then a window this restore
+    /// knows nothing about may have the focus: one you opened and are typing
+    /// in. Taking the focus from it is the one thing never to do.
+    fn in_use(&mut self) -> bool {
+        if let Some(known) = self.in_use {
+            return known;
+        }
+        let ours: HashSet<&String> = self.paired.values().chain(self.anchors.values()).collect();
+        let stranger = self
+            .windows()
+            .into_iter()
+            .find(|w| w.focus_history_id == 0 && !ours.contains(&w.address));
+        // Only a window that came during a long restore says so. One focused
+        // before it began is what a merge is meant to come back from, and in
+        // the first seconds of a login it is an autostarted program.
+        let in_use = self.report.spawned > 0
+            && self.began.elapsed() >= SETTLED_IN
+            && stranger
+                .as_ref()
+                .is_some_and(|w| !self.plan.open_before.contains(&w.address));
+        if let (true, Some(w)) = (in_use, &stranger) {
+            self.note(format!(
+                "focus left where it is: a {} window opened during the restore has it",
+                w.class
+            ));
+        }
+        *self.in_use.insert(in_use)
+    }
+
+    // ── waiting ──
+
+    /// The address of a window that maps on `workspace` and is not one of
+    /// `known`, or `None` once the wait runs out.
+    fn wait_for_new(&self, workspace: &str, known: &HashSet<String>) -> Option<String> {
+        let budget = match self.config.general.tiled_map_timeout_ms {
+            0 => LAYOUT_MAP_TIMEOUT_MS,
+            ms => ms,
+        };
+        self.poll_windows(budget, |windows| {
+            windows
+                .iter()
+                .find(|w| w.workspace.selector() == workspace && !known.contains(&w.address))
+                .map(|w| w.address.clone())
+        })
+    }
+
+    /// Wait until `workspace` holds at least `want` restorable windows.
+    ///
+    /// Returns false on timeout, which the caller reports rather than treats
+    /// as failure: a program that never maps must not hold up everything
+    /// after it.
+    fn wait_for_map(&self, workspace: &str, want: usize) -> bool {
+        self.poll_windows(self.config.general.tiled_map_timeout_ms, |windows| {
+            let here = windows
+                .iter()
+                .filter(|w| w.workspace.selector() == workspace)
+                .count();
+            (here >= want).then_some(())
+        })
+        .is_some()
+    }
+
+    fn poll_windows<T>(
+        &self,
+        budget_ms: u64,
+        look: impl Fn(&[HyprClient]) -> Option<T>,
+    ) -> Option<T> {
+        let deadline = Instant::now() + Duration::from_millis(budget_ms);
+        loop {
+            if let Some(found) = look(&self.windows()) {
+                return Some(found);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            sleep(Duration::from_millis(MAP_POLL_MS));
+        }
+    }
 }
 
-/// Give up rebuilding a workspace's tree, keeping the first reason.
-fn abandon(abandoned: &mut BTreeMap<String, String>, workspace: &str, why: String) {
-    abandoned.entry(workspace.to_string()).or_insert_with(|| {
-        log(format!("layout: workspace {workspace}: {why}"));
-        why
-    });
-}
+/// How far into a restore a window with the focus means that someone is
+/// working in it.
+const SETTLED_IN: Duration = Duration::from_secs(10);
 
 /// How long a window launched for a layout rebuild may take to map, when
 /// `tiled_map_timeout_ms` is 0. Rebuilding cannot go on without it: the next
 /// split is made from it.
 const LAYOUT_MAP_TIMEOUT_MS: u64 = 10_000;
 
-/// The address of a window that maps on `workspace` and is not one of
-/// `known`, or `None` once the wait runs out.
-fn wait_for_new(
-    hyprctl: &dyn HyprctlClient,
-    config: &Config,
-    workspace: &str,
-    known: &HashSet<String>,
-) -> Option<String> {
-    let budget = match config.general.tiled_map_timeout_ms {
-        0 => LAYOUT_MAP_TIMEOUT_MS,
-        ms => ms,
-    };
-    let deadline = Instant::now() + Duration::from_millis(budget);
-    loop {
-        if let Ok(windows) = live_windows(hyprctl, config) {
-            if let Some(w) = windows
-                .into_iter()
-                .find(|w| w.workspace.selector() == workspace && !known.contains(&w.address))
-            {
-                return Some(w.address);
-            }
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        sleep(Duration::from_millis(MAP_POLL_MS));
-    }
-}
+/// How often to look while waiting for a window. Short, because the thing
+/// being waited on is usually a terminal that maps in a few milliseconds.
+const MAP_POLL_MS: u64 = 10;
 
-fn focus(hyprctl: &dyn HyprctlClient, call: &str, report: &mut RestoreReport) {
-    match hyprctl.dispatch(call) {
-        Ok(()) => report.focus_restored = true,
-        Err(e) => log(format!("focus: {e}")),
-    }
-}
-
-/// Pair windows that appeared after the spawns with their saved entries and
-/// place the ones the exec rules could not reach. `seen` are the windows
-/// that are not candidates: those open before the restore, and those already
-/// paired.
-fn sweep(
-    session: &Session,
-    expect: &[usize],
-    hyprctl: &dyn HyprctlClient,
-    config: &Config,
-    opts: &RestoreOptions,
-    mut seen: HashSet<String>,
-    report: &mut RestoreReport,
-) -> HashMap<usize, String> {
-    // Which live window each saved client turned into, so later steps can
-    // address them -- restoring focus needs to name a window.
-    let mut paired: HashMap<usize, String> = HashMap::new();
-    let index_of: HashMap<*const SessionClient, usize> = session
-        .clients
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c as *const SessionClient, i))
-        .collect();
-    let mut pending: Vec<&SessionClient> = expect.iter().map(|&i| &session.clients[i]).collect();
-
-    let deadline = Instant::now() + Duration::from_secs(config.general.sweep_timeout_secs);
-    let poll = Duration::from_millis(config.general.sweep_poll_ms);
-
-    while !pending.is_empty() && Instant::now() < deadline {
-        sleep(poll);
-        let now = match live_windows(hyprctl, config) {
-            Ok(w) => w,
-            Err(e) => {
-                log(format!("sweep: query failed: {e}"));
-                continue;
-            }
-        };
-
-        for window in now {
-            if seen.contains(&window.address) {
-                continue;
-            }
-            let Some((index, basis)) = crate::matching::best(&pending, &window) else {
-                continue;
-            };
-            let saved = pending.remove(index);
-            seen.insert(window.address.clone());
-            if let Some(i) = index_of.get(&(saved as *const SessionClient)) {
-                paired.insert(*i, window.address.clone());
-            }
-            let note = format!("paired {} → {} ({basis})", saved.class, window.address);
-            log(note.clone());
-            if basis.tied > 0 {
-                report.guessed += 1;
-            }
-            if opts.verbose {
-                report.details.push(note);
-            }
-
-            if !needs_placement(saved, &window) {
-                continue;
-            }
-            let calls = fix_calls(saved, &window.address);
-            let mut ok = true;
-            for call in &calls {
-                if let Err(e) = hyprctl.dispatch(call) {
-                    ok = false;
-                    log(format!("place failed for {}: {e}", saved.class));
-                    if opts.verbose {
-                        report
-                            .details
-                            .push(format!("FAIL place {}: {e}", saved.class));
-                    }
-                }
-            }
-            if ok {
-                report.placed += 1;
-                if opts.verbose {
-                    report.details.push(format!(
-                        "place {} → {}",
-                        saved.class,
-                        saved.workspace.selector()
-                    ));
-                }
-            } else {
-                report.failed += 1;
-            }
-        }
-    }
-
-    report.unmatched = pending.len();
-    paired
-}
-
-/// Whether a window that arrived on its own still needs correcting.
-fn needs_placement(saved: &SessionClient, window: &crate::hyprctl::HyprClient) -> bool {
+/// Whether a window still needs correcting to be as it was saved.
+pub fn needs_placement(saved: &SessionClient, window: &HyprClient) -> bool {
     let misplaced = !saved.workspace.same(&window.workspace);
     let geometry_off =
         saved.floating && (!window.floating || window.at != saved.at || window.size != saved.size);
-    misplaced || geometry_off || saved.fullscreen > 0 || saved.pinned
+    misplaced
+        || geometry_off
+        || saved.fullscreen != window.fullscreen && saved.fullscreen > 0
+        || saved.pinned && !window.pinned
 }
 
 /// The window groups recorded in a session, as sets of client indices.
 ///
 /// Hyprland 0.56 offers no way to put a window into an existing group by
-/// address: `into_group` acts on the focused window and takes a direction,
-/// and the `group` spawn rule joins whatever is focused, which a silent
-/// restore never is. Members therefore come back on the right workspace, in
-/// their old order, but ungrouped -- and the restore says so rather than
-/// leaving the user to notice.
+/// address, so rebuilding one takes a detour (`Executor::group_spawn` and
+/// `Executor::regroup`), and where none is taken the restore says so rather
+/// than leaving the user to notice.
 pub fn grouped_sets(session: &Session) -> BTreeMap<u32, Vec<usize>> {
     let mut sets: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for (index, client) in session.clients.iter().enumerate() {
@@ -902,15 +1286,7 @@ pub fn workspace_monitors(session: &Session) -> BTreeMap<String, String> {
         .collect()
 }
 
-pub fn workspace_move_call(workspace: &str, monitor: &str) -> String {
-    format!(
-        "hl.dsp.workspace.move({{ workspace = {}, monitor = {} }})",
-        lua_str(workspace),
-        lua_str(monitor)
-    )
-}
-
-// ── Call builders (pure, unit-tested) ──────────────────────────────────────
+// ── Action builders (pure, unit-tested) ────────────────────────────────────
 
 /// The shell command that starts this window's program.
 pub fn launch_command(argv: &[String], use_uwsm: bool) -> String {
@@ -924,109 +1300,59 @@ pub fn launch_command(argv: &[String], use_uwsm: bool) -> String {
     }
 }
 
-/// `exec_cmd` with the window rules that place the window as it maps.
-pub fn exec_call(command: &str, workspace: &WorkspaceRef, client: &SessionClient) -> String {
-    let mut rules = vec![format!(
-        "workspace = {}",
-        lua_str(&format!("{} silent", workspace.selector()))
-    )];
-    if client.floating {
-        rules.push("float = true".to_string());
-        rules.push(format!("move = {{{}, {}}}", client.at[0], client.at[1]));
-        rules.push(format!("size = {{{}, {}}}", client.size[0], client.size[1]));
+/// Launch a saved window's program with the rules that place it as it maps.
+pub fn launch(command: &str, workspace: &WorkspaceRef, client: &SessionClient) -> Action {
+    Action::Launch {
+        command: command.to_string(),
+        workspace: workspace.selector(),
+        float: client.floating.then_some(Geometry {
+            at: client.at,
+            size: client.size,
+        }),
+        pinned: client.pinned,
     }
-    if client.pinned {
-        rules.push("pin = true".to_string());
-    }
-    format!(
-        "hl.dsp.exec_cmd({}, {{ {} }})",
-        lua_long_str(command),
-        rules.join(", ")
-    )
 }
 
-/// Dispatcher calls that move an existing window to its saved state.
-pub fn fix_calls(client: &SessionClient, address: &str) -> Vec<String> {
-    let target = lua_str(&format!("address:{address}"));
-    let mut calls = vec![format!(
-        "hl.dsp.window.move({{ workspace = {}, follow = false, window = {} }})",
-        lua_str(&client.workspace.selector()),
-        target
-    )];
+/// What moves an existing window to its saved state.
+pub fn placement(client: &SessionClient, address: &str) -> Vec<Action> {
+    let window = || address.to_string();
+    let mut actions = vec![Action::SendToWorkspace {
+        window: window(),
+        workspace: client.workspace.selector(),
+    }];
     if client.floating {
-        calls.push(format!(
-            "hl.dsp.window.float({{ action = 'on', window = {target} }})"
-        ));
+        actions.push(Action::Float { window: window() });
         // Size before position, and position last. A window that has just
         // been floated is still settling, and Hyprland re-centres it as the
         // resize completes; moving afterwards is what makes the placement
-        // stick. `relative = false` pins the coordinates as absolute rather
-        // than as an offset from wherever the window currently sits.
-        calls.push(format!(
-            "hl.dsp.window.resize({{ x = {}, y = {}, window = {} }})",
-            client.size[0], client.size[1], target
-        ));
-        calls.push(format!(
-            "hl.dsp.window.move({{ x = {}, y = {}, relative = false, window = {} }})",
-            client.at[0], client.at[1], target
-        ));
+        // stick.
+        actions.push(Action::Resize {
+            window: window(),
+            size: client.size,
+        });
+        actions.push(Action::MoveTo {
+            window: window(),
+            at: client.at,
+        });
     }
     if client.pinned {
-        calls.push(format!(
-            "hl.dsp.window.pin({{ action = 'on', window = {target} }})"
-        ));
+        actions.push(Action::Pin { window: window() });
     }
     if client.fullscreen > 0 {
-        // Bit 1 is real fullscreen; bit 0 alone is the maximized state.
-        let mode = if client.fullscreen & 2 != 0 {
-            "fullscreen"
-        } else {
-            "maximized"
-        };
-        calls.push(format!(
-            "hl.dsp.window.fullscreen({{ mode = '{mode}', action = 'set', window = {target} }})"
-        ));
+        actions.push(Action::Fullscreen {
+            window: window(),
+            // Bit 1 is real fullscreen; bit 0 alone is the maximized state.
+            maximized: client.fullscreen & 2 == 0,
+        });
     }
-    calls
+    actions
 }
 
-/// How often `wait_for_map` looks. Short, because the thing being waited on
-/// is usually a terminal that maps in a few milliseconds.
-const MAP_POLL_MS: u64 = 25;
-
-/// Wait until `workspace` holds at least `want` restorable windows.
-///
-/// Returns false on timeout, which the caller reports rather than treats as
-/// failure: a program that never maps must not hold up everything after it.
-fn wait_for_map(
-    hyprctl: &dyn HyprctlClient,
-    config: &Config,
-    workspace: &str,
-    want: usize,
-) -> bool {
-    let deadline = Instant::now() + Duration::from_millis(config.general.tiled_map_timeout_ms);
-    loop {
-        let here = live_windows(hyprctl, config)
-            .map(|ws| {
-                ws.iter()
-                    .filter(|w| w.workspace.selector() == workspace)
-                    .count()
-            })
-            .unwrap_or(0);
-        if here >= want {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        sleep(Duration::from_millis(MAP_POLL_MS));
-    }
-}
-
+/// The windows that count: on screen, and not ones the config ignores.
 fn live_windows(
     hyprctl: &dyn HyprctlClient,
     config: &Config,
-) -> Result<Vec<crate::hyprctl::HyprClient>, RestoreError> {
+) -> Result<Vec<HyprClient>, RestoreError> {
     Ok(hyprctl
         .get_clients()?
         .into_iter()
@@ -1042,8 +1368,21 @@ mod tests {
     use crate::session::{BrowserProfile, LaunchInfo};
     use chrono::Utc;
 
+    // What Hyprland is sent, as text: these tests pin the calls themselves.
+    fn exec_call(command: &str, ws: &WorkspaceRef, client: &SessionClient) -> String {
+        launch(command, ws, client).to_string()
+    }
+
+    fn fix_calls(client: &SessionClient, address: &str) -> Vec<String> {
+        placement(client, address)
+            .iter()
+            .map(Action::to_string)
+            .collect()
+    }
+
     fn saved(class: &str, ws: (i32, &str)) -> SessionClient {
         SessionClient {
+            address: String::new(),
             class: class.to_string(),
             initial_class: class.to_string(),
             title: String::new(),
@@ -1099,6 +1438,9 @@ mod tests {
             name: "latest".to_string(),
             schema_version: crate::session::SCHEMA_VERSION,
             created_by: env!("CARGO_PKG_VERSION").to_string(),
+            instance: None,
+            scope: vec![],
+            project: None,
             loaded_from: None,
             workspaces: vec![],
             created_at: Utc::now(),
@@ -1577,6 +1919,7 @@ profile_workspaces = { "Profile 1" = "3" }
         let opts = RestoreOptions {
             saved_topology: true,
             dry_run: true,
+            verbose: true,
             ..Default::default()
         };
         let report =
@@ -1814,6 +2157,7 @@ profile_workspaces = { "Profile 1" = "3" }
         let hypr = Tiler::new(&[]);
         let opts = RestoreOptions {
             dry_run: true,
+            verbose: true,
             ..Default::default()
         };
         let low = layout_session(0.4);
@@ -2094,6 +2438,7 @@ profile_workspaces = { "Profile 1" = "3" }
         let hypr = MockHyprctl::new(vec![vec![]]);
         let opts = RestoreOptions {
             dry_run: true,
+            verbose: true,
             ..Default::default()
         };
         let report = restore_session(&session, &hypr, &config, &opts).unwrap();
@@ -2568,7 +2913,11 @@ profile_workspaces = { "Profile 1" = "3" }
     #[test]
     fn the_workspace_move_call_targets_both_by_name() {
         assert_eq!(
-            workspace_move_call("2", "DP-1"),
+            Action::WorkspaceToMonitor {
+                workspace: "2".into(),
+                monitor: "DP-1".into()
+            }
+            .to_string(),
             "hl.dsp.workspace.move({ workspace = '2', monitor = 'DP-1' })"
         );
     }
@@ -2674,6 +3023,7 @@ profile_workspaces = { "Profile 1" = "3" }
         let hypr = MockHyprctl::new(vec![vec![]]);
         let opts = RestoreOptions {
             dry_run: true,
+            verbose: true,
             ..Default::default()
         };
         let report = restore_session(&session, &hypr, &fast_config(), &opts).unwrap();
