@@ -304,6 +304,7 @@ mod tests {
             monitors: vec![],
             clients: vec![session_client("foot", 1), session_client("firefox", 2)],
             browser_profiles: vec![],
+            background: vec![],
         };
         let config: Config = toml::from_str("").unwrap();
         let result = compare(
@@ -347,6 +348,7 @@ mod tests {
             monitors: vec![],
             clients,
             browser_profiles: vec![],
+            background: vec![],
         }
     }
 

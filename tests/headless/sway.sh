@@ -4,7 +4,7 @@
 export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=2
 LD_LIBRARY_PATH=/run/x/usr/lib sway -c "$XDG_CONFIG_HOME/sway/config" >/run/w/sway.log 2>&1 &
 sway=$!
-for _ in $(seq 100); do
+for _ in $(seq 300); do
   SWAYSOCK=$(ls /run/n/sway-ipc.*.sock 2>/dev/null | head -1)
   [ -n "$SWAYSOCK" ] && SWAYSOCK=$SWAYSOCK swaymsg -t get_version >/dev/null 2>&1 && break
   SWAYSOCK=

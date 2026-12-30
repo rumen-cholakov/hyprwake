@@ -255,9 +255,12 @@ fn plan_against(
     } else {
         relaunch_external(session, config)
     };
+    let mut session = session;
+    let process = crate::process::RealProcessInfo;
+    let runs = |program: &str| !crate::background::running(program, &process).is_empty();
+    session.background.retain(|b| !runs(&b.program));
     // An address from another run of the compositor may by now be some other
     // window's.
-    let mut session = session;
     if session.instance.is_none() || session.instance != desktop.instance() {
         for client in &mut session.clients {
             client.address.clear();
@@ -539,6 +542,16 @@ impl<'a> Executor<'a> {
                 self.spawn(*client, class, workspace, *tiled, *wait_for_previous, &call)
             }
             Step::SpawnProfile { name, call, .. } => self.spawn_profile(name, call),
+            Step::Background { program, call, .. } => {
+                self.stagger();
+                match self.desktop.perform(call) {
+                    Ok(()) => self.note(format!("started {program}, which had no window")),
+                    Err(e) => {
+                        self.report.failed += 1;
+                        self.report.details.push(format!("FAIL {program}: {e}"));
+                    }
+                }
+            }
             Step::LayoutSkipped { workspace, reason } => {
                 self.layout_done(workspace, Some(reason.to_string()));
                 self.note(format!(
@@ -1571,6 +1584,7 @@ mod tests {
             monitors: vec![],
             clients,
             browser_profiles: vec![],
+            background: vec![],
         }
     }
 

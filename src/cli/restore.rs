@@ -714,7 +714,34 @@ pub fn switch(args: SwitchArgs, config: &Config, dir: &Path, verbose: bool) -> E
     open(args, config, dir, verbose)
 }
 
-pub fn pick(menu: Option<String>, config: &Config, dir: &Path, verbose: bool) -> ExitCode {
+pub fn pick(
+    menu: Option<String>,
+    history: bool,
+    config: &Config,
+    dir: &Path,
+    verbose: bool,
+) -> ExitCode {
+    if history {
+        let name = &config.general.default_session;
+        let session = match sessions::pick_moment(menu, name, dir) {
+            Ok(Some(session)) => session,
+            Ok(None) => return ExitCode::SUCCESS,
+            Err(e) => return fail(e),
+        };
+        let run = Run {
+            config,
+            dir,
+            reason: Reason::Manual,
+            keep_copy: false,
+            json: false,
+        };
+        let opts = RestoreOptions {
+            missing_only: true,
+            verbose,
+            ..Default::default()
+        };
+        return run.go(&session, &opts);
+    }
     let name = match sessions::pick(menu, dir) {
         Ok(Some(name)) => name,
         Ok(None) => return ExitCode::SUCCESS,

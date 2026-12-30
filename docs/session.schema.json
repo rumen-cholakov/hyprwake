@@ -22,7 +22,19 @@
     "monitors": { "type": "array", "items": { "$ref": "#/$defs/monitor" } },
     "workspaces": { "type": "array", "items": { "$ref": "#/$defs/workspace" } },
     "clients": { "type": "array", "items": { "$ref": "#/$defs/client" } },
-    "browser_profiles": { "type": "array", "items": { "$ref": "#/$defs/browser_profile" } }
+    "browser_profiles": { "type": "array", "items": { "$ref": "#/$defs/browser_profile" } },
+    "background": {
+      "description": "Programs that ran without a window. Absent when there were none.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["program", "argv"],
+        "properties": {
+          "program": { "type": "string" },
+          "argv": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    }
   },
   "$defs": {
     "pair": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },

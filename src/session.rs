@@ -1,5 +1,6 @@
 //! The saved session: what a snapshot contains and how it is stored.
 
+use crate::background::Background;
 use crate::workspace::WorkspaceRef;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,9 @@ pub struct Session {
     pub clients: Vec<SessionClient>,
     #[serde(default)]
     pub browser_profiles: Vec<BrowserProfile>,
+    /// Programs that ran without a window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background: Vec<Background>,
     /// The version this snapshot carried *on disk*, before migration.
     ///
     /// Not serialised: it is a fact about the file just read, not about the
@@ -603,6 +607,7 @@ pub mod testing {
             monitors: vec![],
             clients: classes.iter().map(|c| client(c)).collect(),
             browser_profiles: vec![],
+            background: vec![],
         }
     }
 }

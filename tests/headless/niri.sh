@@ -6,7 +6,7 @@ LD_LIBRARY_PATH=/run/x/usr/lib \
   WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 \
   WLR_RENDERER=${HL_RENDER:+gles2} WLR_RENDER_DRM_DEVICE=$HL_RENDER \
   cage -- env -u LD_LIBRARY_PATH niri >/run/w/niri.log 2>&1 &
-for _ in $(seq 100); do
+for _ in $(seq 300); do
   NIRI_SOCKET=$(ls /run/n/niri.*.sock 2>/dev/null | head -1)
   [ -n "$NIRI_SOCKET" ] && NIRI_SOCKET=$NIRI_SOCKET niri msg version >/dev/null 2>&1 && break
   NIRI_SOCKET=

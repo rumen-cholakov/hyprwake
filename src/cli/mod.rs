@@ -49,6 +49,9 @@ enum Commands {
         /// A command that reads lines and prints the one chosen
         #[arg(long)]
         menu: Option<String>,
+        /// Choose from the desktops the default session went through
+        #[arg(long)]
+        history: bool,
     },
     /// List saved sessions
     List {
@@ -176,6 +179,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Write the manual pages into a directory, for packages
+    #[command(hide = true)]
+    Man { dir: PathBuf },
     /// Print a completion script for your shell
     Completions { shell: clap_complete::Shell },
 }
@@ -192,6 +198,14 @@ pub fn run() -> ExitCode {
             &mut std::io::stdout(),
         );
         return ExitCode::SUCCESS;
+    }
+    if let Commands::Man { dir } = &cli.command {
+        let pages = std::fs::create_dir_all(dir)
+            .and_then(|()| clap_mangen::generate_to(Cli::command(), dir));
+        return match pages {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(e),
+        };
     }
     if let Commands::Confirm { command } = &cli.command {
         return fail(hyprwake::confirm::run(command));
@@ -214,7 +228,7 @@ pub fn run() -> ExitCode {
         Commands::Open(args) => restore::open(args, config, dir, verbose),
         Commands::Close(args) => restore::close(args, config, dir),
         Commands::Switch(args) => restore::switch(args, config, dir, verbose),
-        Commands::Pick { menu } => restore::pick(menu, config, dir, verbose),
+        Commands::Pick { menu, history } => restore::pick(menu, history, config, dir, verbose),
         Commands::List { json } => sessions::list(dir, json, verbose),
         Commands::History { name, limit, json } => {
             sessions::history(name, limit, json, config, dir)
@@ -244,6 +258,7 @@ pub fn run() -> ExitCode {
         Commands::Adapters { command } => providers::adapters(command, config),
         Commands::Confirm { .. }
         | Commands::Hold { .. }
+        | Commands::Man { .. }
         | Commands::ResumeWith { .. }
         | Commands::Completions { .. } => unreachable!("handled above"),
     }

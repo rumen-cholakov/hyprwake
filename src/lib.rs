@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod autosave;
 pub mod awaited;
+pub mod background;
 pub mod browsers;
 pub mod capture;
 pub mod choose;

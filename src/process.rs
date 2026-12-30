@@ -80,6 +80,10 @@ pub trait ProcessInfoProvider {
     fn can_run(&self, _program: &str) -> bool {
         true
     }
+    /// Every process of yours, the oldest first.
+    fn all(&self) -> Vec<i32> {
+        vec![]
+    }
     /// The commands of all `.desktop` files.
     fn desktop_commands(&self) -> Vec<Vec<String>> {
         vec![]
@@ -244,6 +248,21 @@ impl ProcessInfoProvider for RealProcessInfo {
         found
     }
 
+    fn all(&self) -> Vec<i32> {
+        use std::os::unix::fs::MetadataExt;
+        let me = std::fs::metadata("/proc/self").map(|m| m.uid()).ok();
+        let mut found: Vec<(u64, i32)> = std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.metadata().ok().map(|m| m.uid()) == me)
+            .filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .filter_map(|pid| Some((started_at(pid)?, pid)))
+            .collect();
+        found.sort_unstable();
+        found.into_iter().map(|(_, pid)| pid).collect()
+    }
+
     fn desktop_commands(&self) -> Vec<Vec<String>> {
         crate::packaging::desktop_commands(&application_dirs())
     }
@@ -388,6 +407,11 @@ pub mod mock {
         }
         fn exe(&self, pid: i32) -> Option<PathBuf> {
             self.exes.get(&pid).cloned()
+        }
+        fn all(&self) -> Vec<i32> {
+            let mut pids: Vec<i32> = self.comms.keys().copied().collect();
+            pids.sort_unstable();
+            pids
         }
     }
 }

@@ -59,6 +59,7 @@ pub fn closed_since(
         monitors: vec![],
         workspaces: vec![],
         browser_profiles: vec![],
+        background: vec![],
         ..newest
     })
 }

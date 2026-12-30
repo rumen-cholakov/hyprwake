@@ -2,11 +2,12 @@
 name = "hyprwake"
 version = "0.2.0"
 edition = "2021"
-description = "Save and restore Hyprland sessions: windows, workspaces, terminal directories and TUIs"
+rust-version = "1.89"
+description = "Save and restore Hyprland, sway and niri sessions: windows, workspaces, terminal directories and TUIs"
 license = "MIT"
 repository = "https://github.com/rumen-cholakov/hyprwake"
 readme = "README.md"
-keywords = ["hyprland", "wayland", "session", "restore"]
+keywords = ["hyprland", "sway", "niri", "wayland", "session"]
 categories = ["command-line-utilities"]
 
 [features]
@@ -26,11 +27,28 @@ thiserror = "2"
 # Post-quantum keys only: no classic X25519, no SSH, no plugins.
 age = { version = "0.13", default-features = false, features = ["armor"] }
 sha2 = "0.11"
+clap_mangen = "0.3.4"
 
 [dev-dependencies]
 tempfile = "3"
 assert_cmd = "2"
 predicates = "3"
+
+[package.metadata.deb]
+maintainer = "Rumen Cholakov <https://github.com/rumen-cholakov>"
+section = "utils"
+depends = "$auto"
+suggests = "hyprland | sway | niri, sqlite3"
+# `cargo deb` runs no commands, so the workflow writes these first.
+assets = [
+  ["target/release/hyprwake", "usr/bin/", "755"],
+  ["target/dist/man/*.1", "usr/share/man/man1/", "644"],
+  ["target/dist/hyprwake.bash", "usr/share/bash-completion/completions/hyprwake", "644"],
+  ["target/dist/_hyprwake", "usr/share/zsh/vendor-completions/", "644"],
+  ["target/dist/hyprwake.fish", "usr/share/fish/vendor_completions.d/", "644"],
+  ["README.md", "usr/share/doc/hyprwake/", "644"],
+  ["CHANGELOG.md", "usr/share/doc/hyprwake/", "644"],
+]
 
 [profile.release]
 lto = "thin"

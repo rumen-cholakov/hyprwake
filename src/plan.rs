@@ -95,6 +95,12 @@ pub enum Step {
         command: String,
         call: Action,
     },
+    /// Start a program that had no window.
+    Background {
+        program: String,
+        command: String,
+        call: Action,
+    },
     /// Pair windows that arrive with these saved entries, and place the ones
     /// the launch rules could not reach.
     Sweep { expect: Vec<usize> },
@@ -230,6 +236,9 @@ pub fn plan(
         planner.profiles();
         // A browser that a web app has started does not reopen its session.
         planner.launches(true);
+        if opts.only.is_empty() {
+            planner.background();
+        }
         // Everything not already on screen: windows launched above, and
         // those their programs reopen on their own.
         let expect = (0..session.clients.len())
@@ -658,6 +667,28 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Programs that had no window. One that opens a window all the same
+    /// does it where you were, behind what you are doing.
+    fn background(&mut self) {
+        let focused = self.session.monitors.iter().find(|m| m.focused);
+        let there = focused.and_then(|m| m.active_workspace.as_ref());
+        let workspace = there.map_or("1".to_string(), |w| w.selector());
+        for b in &self.session.background {
+            let command = launch_command(&b.argv, self.use_uwsm);
+            self.steps.push(Step::Background {
+                program: b.program.clone(),
+                call: Action::Launch {
+                    command: command.clone(),
+                    workspace: workspace.clone(),
+                    float: None,
+                    pinned: false,
+                    mark: None,
+                },
+                command,
+            });
+        }
+    }
+
     // ── monitors and focus ──
 
     /// After the windows exist: Hyprland has no workspace to move until
@@ -801,7 +832,10 @@ pub fn with_geometry(client: &SessionClient, geometry: Option<&Geometry>) -> Ses
 impl Step {
     /// Whether this starts a program.
     pub fn is_launch(&self) -> bool {
-        matches!(self, Step::Spawn { .. } | Step::SpawnProfile { .. })
+        matches!(
+            self,
+            Step::Spawn { .. } | Step::SpawnProfile { .. } | Step::Background { .. }
+        )
     }
 
     /// What the executor reports for a monitor it will not use.
@@ -863,6 +897,14 @@ pub fn render(plan: &RestorePlan, opts: &RestoreOptions) -> RestoreReport {
                 ..
             } => {
                 out.push(format!("[dry-run] {class} → {command}"));
+                out.push(format!("{sent}{call}"));
+            }
+            Step::Background {
+                program,
+                command,
+                call,
+            } => {
+                out.push(format!("[dry-run] {program}, without a window → {command}"));
                 out.push(format!("{sent}{call}"));
             }
             Step::SpawnProfile {
@@ -1012,6 +1054,7 @@ mod tests {
             workspaces: vec![],
             clients,
             browser_profiles: vec![],
+            background: vec![],
         }
     }
 

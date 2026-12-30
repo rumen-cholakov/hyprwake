@@ -14,7 +14,8 @@
 //! not recorded at all. That is what makes it affordable to record every
 //! change.
 
-use crate::session::{migrated, Session};
+use crate::background::Background;
+use crate::session::{migrated, Origin, Session};
 use crate::storage;
 use crate::workspace::WorkspaceRef;
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
@@ -33,7 +34,7 @@ pub fn dir_for(sessions_dir: &Path) -> PathBuf {
 #[serde(untagged)]
 enum Line {
     Part { part: String, value: Value },
-    Snapshot { snapshot: Record },
+    Snapshot { snapshot: Box<Record> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,11 +48,20 @@ struct Record {
     created_by: String,
     #[serde(default)]
     hyprland_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compositor: Option<Origin>,
+    /// What makes it a context, and a template.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    scope: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
     monitors: String,
     /// What each monitor was showing, and whether it had the focus.
     views: Vec<(Option<WorkspaceRef>, bool)>,
     workspaces: String,
     browser_profiles: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    background: Vec<Background>,
     /// Each window's part, its place in the focus order, and its title.
     clients: Vec<(String, i32, String)>,
 }
@@ -64,6 +74,7 @@ impl Record {
         self.monitors == other.monitors
             && self.workspaces == other.workspaces
             && self.browser_profiles == other.browser_profiles
+            && self.background == other.background
             && self.instance == other.instance
             && parts(self) == parts(other)
     }
@@ -117,6 +128,9 @@ fn take_apart(session: &Session) -> serde_json::Result<(Record, Vec<(String, Val
         schema_version: session.schema_version,
         created_by: session.created_by.clone(),
         hyprland_version: session.hyprland_version.clone(),
+        compositor: session.compositor.clone(),
+        scope: session.scope.clone(),
+        project: session.project.clone(),
         monitors: monitors.0.clone(),
         views: session
             .monitors
@@ -125,6 +139,7 @@ fn take_apart(session: &Session) -> serde_json::Result<(Record, Vec<(String, Val
             .collect(),
         workspaces: workspaces.0.clone(),
         browser_profiles: profiles.0.clone(),
+        background: session.background.clone(),
         clients,
     };
     parts.extend([monitors, workspaces, profiles]);
@@ -146,7 +161,7 @@ fn read_day(path: &Path) -> Day {
             Ok(Line::Part { part, value }) => {
                 day.parts.insert(part, value);
             }
-            Ok(Line::Snapshot { snapshot }) => day.records.push(snapshot),
+            Ok(Line::Snapshot { snapshot }) => day.records.push(*snapshot),
             // A line cut short by a power cut. The rest still counts.
             Err(_) => {}
         }
@@ -177,7 +192,7 @@ fn skim(content: &[u8], name: &str) -> (HashSet<String>, Option<Record>) {
         .into_iter()
         .rev()
         .find_map(|l| match serde_json::from_slice(l) {
-            Ok(Line::Snapshot { snapshot }) if snapshot.name == name => Some(snapshot),
+            Ok(Line::Snapshot { snapshot }) if snapshot.name == name => Some(*snapshot),
             _ => None,
         });
     (parts, last)
@@ -210,9 +225,13 @@ impl Day {
             "name": record.name,
             "created_at": record.at,
             "hyprland_version": record.hyprland_version,
+            "compositor": record.compositor,
+            "scope": record.scope,
+            "project": record.project,
             "monitors": monitors,
             "workspaces": self.parts.get(&record.workspaces)?,
             "browser_profiles": self.parts.get(&record.browser_profiles)?,
+            "background": record.background,
             "clients": clients,
         });
         migrated(whole).ok()
@@ -267,7 +286,7 @@ pub fn record(session: &Session, dir: &Path, keep_days: u32) -> std::io::Result<
         }
     }
     out.push_str(&serde_json::to_string(&Line::Snapshot {
-        snapshot: record,
+        snapshot: Box::new(record),
     })?);
     out.push('\n');
     storage::append(&path, out.as_bytes())?;
@@ -443,6 +462,16 @@ mod tests {
         let mut s = seen(&["foot", "code"], 0);
         s.clients[0].title = "vim — notes".into();
         s.clients[1].focus_history_id = 3;
+        s.background = vec![Background {
+            program: "slack".into(),
+            argv: vec!["slack".into(), "-u".into()],
+        }];
+        s.scope = vec!["3".into()];
+        s.project = Some("{home}/app".into());
+        s.compositor = Some(Origin {
+            name: "niri".into(),
+            version: "26.04".into(),
+        });
         record(&s, dir.path(), 14).unwrap();
         let back = at(dir.path(), "latest", noon()).unwrap();
         assert_eq!(

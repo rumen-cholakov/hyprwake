@@ -332,6 +332,10 @@ pub struct LaunchConfig {
     /// auto-detects by looking for the binary.
     #[serde(default)]
     pub use_uwsm: Option<bool>,
+    /// Programs to save and start again even when they have no window, by
+    /// name; see [`crate::background`].
+    #[serde(default)]
+    pub background: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

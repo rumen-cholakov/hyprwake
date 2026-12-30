@@ -66,6 +66,8 @@ pub fn capture_session(
         crate::logging::log(format!("providers: {problem}"));
     }
 
+    let pids: Vec<i32> = raw_clients.iter().map(|c| c.pid).collect();
+    let background = crate::background::without_a_window(&config.launch.background, &pids, process);
     let browser_profiles = collect_browser_profiles(&raw_clients, &providers);
     // Classes whose windows the browser itself will reopen, one per profile.
     let profile_driven: HashSet<&str> = browser_profiles.iter().map(|p| p.class.as_str()).collect();
@@ -182,6 +184,7 @@ pub fn capture_session(
         monitors,
         clients,
         browser_profiles,
+        background,
     })
 }
 

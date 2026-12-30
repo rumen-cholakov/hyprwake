@@ -299,8 +299,54 @@ const MENUS: &[&[&str]] = &[
 /// Let a menu pick a session. `Ok(None)` when it was dismissed.
 pub fn pick(menu: Option<String>, dir: &Path) -> Result<Option<String>, String> {
     let sessions = list_sessions(dir).map_err(|e| e.to_string())?;
-    if sessions.is_empty() {
-        return Err("no saved sessions to pick from".into());
+    let lines: Vec<String> = sessions
+        .iter()
+        .map(|s| {
+            format!(
+                "{}  ·  {}, {}",
+                s.name,
+                count(s.client_count, "window"),
+                ago(s.created_at)
+            )
+        })
+        .collect();
+    let at = ask_menu(menu, &lines, "saved sessions")?;
+    Ok(at.map(|i| sessions[i].name.clone()))
+}
+
+/// Let a menu pick a moment of `name`'s history.
+pub fn pick_moment(
+    menu: Option<String>,
+    name: &str,
+    dir: &Path,
+) -> Result<Option<Session>, String> {
+    let history = history::dir_for(dir);
+    let mut entries = history::entries(&history, name);
+    entries.truncate(200);
+    let lines: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            format!(
+                "{}  ·  {}, {}",
+                e.at.with_timezone(&chrono::Local)
+                    .format("%a %d %b %H:%M:%S"),
+                count(e.windows, "window"),
+                ago(e.at)
+            )
+        })
+        .collect();
+    let at = ask_menu(menu, &lines, "desktops in the history")?;
+    at.map(|i| {
+        history::at(&history, name, entries[i].at)
+            .ok_or_else(|| "that one cannot be read any more".to_string())
+    })
+    .transpose()
+}
+
+/// Show `lines` in a menu, and say which was picked, if one was.
+fn ask_menu(menu: Option<String>, lines: &[String], what: &str) -> Result<Option<usize>, String> {
+    if lines.is_empty() {
+        return Err(format!("no {what} to pick from"));
     }
     let mut command = match &menu {
         Some(menu) => {
@@ -318,17 +364,6 @@ pub fn pick(menu: Option<String>, dir: &Path) -> Result<Option<String>, String> 
             c
         }
     };
-    let lines: Vec<String> = sessions
-        .iter()
-        .map(|s| {
-            format!(
-                "{}  ·  {}, {}",
-                s.name,
-                count(s.client_count, "window"),
-                ago(s.created_at)
-            )
-        })
-        .collect();
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -340,8 +375,7 @@ pub fn pick(menu: Option<String>, dir: &Path) -> Result<Option<String>, String> 
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let picked = String::from_utf8_lossy(&out.stdout);
-    let at = lines
+    Ok(lines
         .iter()
-        .position(|l| l == picked.trim_end_matches('\n'));
-    Ok(at.map(|i| sessions[i].name.clone()))
+        .position(|l| l == picked.trim_end_matches('\n')))
 }

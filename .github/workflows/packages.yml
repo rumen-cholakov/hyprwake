@@ -1,0 +1,60 @@
+name: Packages
+
+# Whether each package still builds, and what is in it runs. Nothing is
+# published from here.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - flake.*
+      - packaging/**
+      - scripts/dist-files.sh
+      - .copr/**
+      - .github/workflows/packages.yml
+  workflow_dispatch:
+
+jobs:
+  deb:
+    name: Debian and Ubuntu
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install --locked cargo-deb
+      - run: cargo build --release --locked
+      - run: scripts/dist-files.sh target/release/hyprwake target/dist
+      - run: cargo deb --no-build
+      - run: sudo dpkg -i target/debian/*.deb && hyprwake --version && man -w hyprwake
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: target/debian/*.deb
+
+  rpm:
+    name: Fedora
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - run: dnf -y install git-core make cargo rust gcc rpm-build dnf-plugins-core
+      - uses: actions/checkout@v5
+      - run: make -f .copr/Makefile srpm outdir="$PWD/target/srpm"
+      - run: dnf -y builddep target/srpm/*.src.rpm
+      - run: rpmbuild --rebuild --define "_rpmdir $PWD/target/rpm" target/srpm/*.src.rpm
+      - run: dnf -y install target/rpm/*/*.rpm && hyprwake --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm
+          path: target/rpm/*/*.rpm
+
+  nix:
+    name: Nix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - run: nix build --print-build-logs
+      - run: ./result/bin/hyprwake --version

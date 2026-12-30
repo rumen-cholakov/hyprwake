@@ -269,6 +269,16 @@ fn store(
         "Stored '{name}'{from}: {}.{kept}",
         count(session.clients.len(), "window")
     );
+    let absent = share::absent(&session);
+    if !absent.is_empty() {
+        println!("Not on this machine, so what needs it will not come back as it was:");
+        for path in absent.iter().take(10) {
+            println!("  {}", share::printable(path));
+        }
+        if absent.len() > 10 {
+            println!("  … and {} more", absent.len() - 10);
+        }
+    }
     let verb = if session.scope.is_empty() {
         "restore"
     } else {

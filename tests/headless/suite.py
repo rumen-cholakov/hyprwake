@@ -653,6 +653,55 @@ def contexts_that_are_busy_or_stay():
 
 
 @case
+def a_moment_from_a_menu():
+    config("", "debounce_ms = 200\nsave_drop_fraction = 0\n")
+    w = watching()
+    try:
+        for cls in ("a", "b"):
+            launch(cls, 2)
+        wait("a save of both", lambda: os.path.exists("/run/w/data/hyprwake/sessions/latest.json")
+             and len(stored("latest")["clients"]) == 2)
+        close("a", "b")
+        launch("c", 1)
+        wait("a save of the third", lambda: [c["class"] for c in stored("latest")["clients"]] == ["c"])
+        out = wake("pick", "--history", "--menu", "grep -m1 '2 windows'")
+        assert sorted(shape()) == ["a", "b", "c"], out
+        wake("pick", "--history", "--menu", "true")
+    finally:
+        w.terminate()
+        w.wait()
+
+
+@case
+def a_program_without_a_window():
+    config("background = ['tray-thing']\n")
+    os.makedirs("/run/w/home/bin", exist_ok=True)
+    thing = "/run/w/home/bin/tray-thing"
+    with open(thing, "w") as f:
+        f.write("#!/bin/bash\nwhile sleep 1; do :; done\n")
+    os.chmod(thing, 0o755)
+
+    def runs():
+        return subprocess.run(["pgrep", "-f", "bin/tray-thing"], capture_output=True, text=True).stdout.split()
+
+    p = subprocess.Popen([thing, "--quiet"])
+    launch("a", 2)
+    wake("save", "t")
+    assert [b["program"] for b in stored("t")["background"]] == ["tray-thing"], stored("t")["background"]
+    close("a")
+    wake("restore", "t")
+    assert len(runs()) == 1, "it was running already"
+    close("a")
+    p.kill()
+    p.wait()
+    assert "tray-thing, without a window" in wake("restore", "t", "--dry-run")
+    wake("restore", "t")
+    wait("the program", lambda: len(runs()) == 1)
+    assert list(shape()) == ["a"]
+    assert "0 windows" in wake("restore", "t", "--missing-only", "--dry-run"), "it is known to run"
+
+
+@case
 def only_some_of_it():
     config("")
     tree()

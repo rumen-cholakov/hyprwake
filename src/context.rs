@@ -66,6 +66,8 @@ pub fn scoped(mut session: Session, workspaces: &[String]) -> Session {
             clients[i].launch.spawn = true;
         }
     }
+    // What has no window is on no workspace.
+    session.background.clear();
     session.scope = workspaces.to_vec();
     session.clients = clients;
     session

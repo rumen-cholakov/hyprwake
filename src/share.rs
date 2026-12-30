@@ -382,8 +382,9 @@ impl Moves {
     /// Point a session at the directories of this machine.
     pub fn apply(&self, session: &mut Session, shells: &BTreeSet<String>) {
         let template = session.project.is_some();
-        for client in &mut session.clients {
-            let argv = &mut client.launch.argv;
+        let windows = session.clients.iter_mut().map(|c| &mut c.launch.argv);
+        let background = session.background.iter_mut().map(|b| &mut b.argv);
+        for argv in windows.chain(background) {
             let script = script(argv, shells);
             for (i, arg) in argv.iter_mut().enumerate() {
                 if Some(i) != script {
@@ -444,7 +445,32 @@ pub fn commands(session: &Session, config: &Config, home: &Path) -> Vec<String> 
             &browser, p,
         )))
     });
-    windows.chain(profiles).map(|c| printable(&c)).collect()
+    let background = session.background.iter();
+    let background = background.map(|b| crate::lua::shell_join(&b.argv));
+    windows
+        .chain(profiles)
+        .chain(background)
+        .map(|c| printable(&c))
+        .collect()
+}
+
+/// Directories and files the session's commands name that this machine does
+/// not have: a checkout not made yet, a disk not attached.
+pub fn absent(session: &Session) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let windows = session.clients.iter().map(|c| &c.launch.argv);
+    let background = session.background.iter().map(|b| &b.argv);
+    for argv in windows.chain(background) {
+        // The program itself is looked for by `restore`.
+        for arg in argv.iter().skip(1) {
+            let path = arg.split_once('=').map_or(arg.as_str(), |(_, value)| value);
+            let there = !path.starts_with('/') || Path::new(path).exists();
+            if !there && !out.iter().any(|p| p == path) {
+                out.push(path.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Text from another machine as it can be shown: a terminal acts on control
@@ -572,6 +598,20 @@ mod tests {
     }
 
     // ── keys and encryption ──
+
+    #[test]
+    fn what_is_not_on_this_machine_is_named_once() {
+        let mut session = crate::session::testing::session_with("t", &["foot", "zathura", "code"]);
+        let argv = [
+            vec!["foot", "-D", "/", "--app-id=foot"],
+            vec!["/gone/bin/zathura", "/gone/a.pdf", "relative.pdf"],
+            vec!["code", "--folder=/gone/b", "/gone/a.pdf"],
+        ];
+        for (client, argv) in session.clients.iter_mut().zip(argv) {
+            client.launch.argv = argv.into_iter().map(String::from).collect();
+        }
+        assert_eq!(absent(&session), ["/gone/a.pdf", "/gone/b"]);
+    }
 
     #[test]
     fn an_export_is_read_back_in_every_form() {

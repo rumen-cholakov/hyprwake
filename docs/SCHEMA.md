@@ -52,6 +52,7 @@ by its own `contract` number.
 | `workspaces` | [Workspace] | v2 | One per workspace that held a window. |
 | `clients` | [Client] | v1 | Every saved window, in the order the compositor listed them. Indices into this list are how other fields refer to a window. |
 | `browser_profiles` | [BrowserProfile] | v1 | Browser profiles to reopen, one window each. |
+| `background` | [{`program`, `argv`}] | v2, 0.3 | Programs that ran without a window, of those named in `[launch] background`. Absent when there were none. |
 
 ### Monitor
 

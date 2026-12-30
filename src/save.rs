@@ -81,6 +81,7 @@ fn same_desktop(a: &Session, b: &Session) -> bool {
             "workspaces": s.workspaces,
             "clients": s.clients,
             "browser_profiles": s.browser_profiles,
+            "background": s.background,
         })
     };
     shape(a) == shape(b)
@@ -307,6 +308,7 @@ mod tests {
                 })
                 .collect(),
             browser_profiles: vec![],
+            background: vec![],
         }
     }
 
