@@ -68,8 +68,18 @@ def close_all():
     time.sleep(0.1)
 
 
+def visit():
+    """A window out of sight may take a new size only once it is looked at."""
+    spaces = ask("workspaces")
+    back = next(w for w in spaces if w["is_focused"])
+    for space in [w for w in spaces if w["active_window_id"] and w != back] + [back]:
+        do("focus-workspace", space["name"] or space["idx"])
+        time.sleep(0.2)
+
+
 def picture():
     """Everything a restore is supposed to bring back."""
+    visit()
     spaces = {w["id"]: w["name"] or w["idx"] for w in ask("workspaces")}
     out = {}
     for app, w in windows().items():

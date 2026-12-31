@@ -7,7 +7,7 @@ pkgdesc="Save and restore Hyprland, sway and niri sessions, including terminal d
 arch=('x86_64' 'aarch64')
 url="https://github.com/rumen-cholakov/hyprwake"
 license=('MIT')
-depends=('gcc-libs' 'glibc')
+depends=('glibc' 'libgcc')
 makedepends=('cargo')
 optdepends=(
   'hyprland: one of the compositors it works with'

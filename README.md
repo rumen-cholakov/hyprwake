@@ -546,6 +546,9 @@ table when you list any — and are read into the same providers.
 - **A tiled window resized seconds before you log out** may come back in its old
   size. Hyprland announces no resizes, so they are seen at the next change or
   within five minutes, and by the last save if your windows are still open then.
+- **On niri, a workspace you have not opened since the restore** may be saved with
+  its old column widths. A window out of sight takes its new width only when it is
+  looked at, and niri tells the old one until then.
 - **Programs that cannot be found again.** When `/proc` says nothing useful,
   the application's `.desktop` file is used. If there is none either, `doctor`
   names the window.

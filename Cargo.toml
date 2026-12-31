@@ -39,6 +39,11 @@ maintainer = "Rumen Cholakov <https://github.com/rumen-cholakov>"
 section = "utils"
 depends = "$auto"
 suggests = "hyprland | sway | niri, sqlite3"
+# Without it, this is the whole README.
+extended-description = """\
+Hyprwake remembers the windows of a Wayland desktop: which were open, on which
+workspace and in which layout, which directory each terminal was in and what it
+was running. After a reboot it puts them back."""
 # `cargo deb` runs no commands, so the workflow writes these first.
 assets = [
   ["target/release/hyprwake", "usr/bin/", "755"],

@@ -51,7 +51,7 @@ Everything here is on the development branch and not in a release yet.
 | History | `--at`, `undo`, `diff`, a menu. A test holds a busy day under 1 MB | Headless |
 | Other machines | Encrypted export and import, `send` over ssh, a synced folder | Through a real ssh server, between two home directories on one machine |
 | Power cuts | What `save` said is saved is there | A virtual machine switched off right after it |
-| Packages | Arch, Debian, Fedora, Nix, manual pages, completions | The Arch and Debian packages were built. The Fedora and Nix ones, and the two workflows that build packages and run the headless suites, have never been run |
+| Packages | Arch, Debian, Fedora, Nix, manual pages, completions | Each was built with its tests and installed in a container of its distribution: Arch, Ubuntu 24.04, Fedora 45 and Nix. The scripts of the release, package and compositor workflows were run the same way. The workflows themselves have not run on GitHub, nor anything on ARM |
 
 ## What is next
 

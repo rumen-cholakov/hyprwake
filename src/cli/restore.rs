@@ -219,7 +219,7 @@ impl Run<'_> {
     /// An unattended restore that does not happen, said where it is seen.
     fn declined(&self, why: &str) -> ExitCode {
         if self.json {
-            print_json(&serde_json::json!({ "declined": why }), true);
+            let _ = print_json(&serde_json::json!({ "declined": why }), true);
         } else {
             println!("{why}");
         }
@@ -299,7 +299,7 @@ impl Run<'_> {
                 "windows": report.windows,
                 "layouts": report.layouts,
             });
-            print_json(&outcome, true);
+            let _ = print_json(&outcome, true);
         } else {
             for line in &report.details {
                 println!("{line}");
