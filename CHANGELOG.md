@@ -42,6 +42,28 @@
 - **Two monitors with the same serial** are told apart by their ports.
 - **What `save` said is saved survives a power cut** right after it.
 - A window opening while a group is rebuilt no longer ends up in it.
+- **`close --all` no longer costs Chromium browsers their windows.** Closed one
+  by one, all but the last were forgotten. They are now ended as a whole.
+- **Chromium itself comes back in place.** It was started without its launcher,
+  and its windows then had another class.
+- **A viewer opened on a file by its name alone** (`zathura paper.pdf`) finds the
+  file again.
+- **Late and restarted windows are recognised on Hyprland 0.57**, where a new
+  window can have the address of one that just closed. The watcher took it for the
+  old one and left it where it was. A late window that opens its workspace now also
+  has that workspace put on its monitor.
+- **A floating window stayed on the wrong monitor** with `hotplug = true` on Hyprland
+  0.56, which gives a returning monitor its workspaces back but not such windows.
+- **Several windows of one browser** go to their own workspaces more reliably. They
+  appear before they have their page's title, and hyprwake guessed which was which.
+  It now waits up to two seconds for the title, which counts for more than the
+  workspace the browser happened to open them on.
+- **No window is lost at login on uwsm.** Until the program behind `uwsm-app` runs,
+  every `uwsm-app` restarts it, and systemd refuses after five times. A restore
+  starts many at once, so one could fail to open. It is now started first.
+- **A watcher that was restarted saves what changed while it was away**, not only
+  after the next change or five minutes.
+- The history keeps what makes a session a context or a template.
 
 ### New
 
@@ -95,6 +117,8 @@
 - **Late windows find their place.** One that comes after a restore gave up on
   it is put there by the watcher. So are the windows of a program that restarts
   itself, as browsers do to update (`[restore] follow_restarts`).
+- **After Hyprland crashes**, a notification says how to bring the session back, or
+  with `[restore] after_crash = true` it comes back by itself.
 - **A fourth restore within five minutes is left to you**, in case something in
   the session is ending it.
 - **Sessions on other machines.** `hyprwake export` writes a session encrypted
@@ -104,6 +128,21 @@
   folder. `hyprwake key` prints your public key. Building now needs Rust 1.89.
 - **Asking first.** `[tui] confirm` lists programs to ask about before running
   them again.
+- **`restore --only WHAT`** reopens one program or workspace of a session.
+- **`switch -`** goes back to the context before, `open --branch NAME` opens a
+  template in that branch's git worktree, and `[contexts] keep` names windows
+  that stay open.
+- **A context is not closed while something runs** in one of its terminals that
+  would not come back. `--force` closes it.
+- **Web apps come back as themselves**, after their browser.
+- **`hyprwake resume-with -- COMMAND`** lets a program in a terminal say how to
+  reopen it.
+- **Programs without a window**, such as a chat in the tray, are saved and
+  started again when named in `[launch] background`.
+- **`pick --history`** goes back to a desktop chosen from a menu.
+- `import` says which directories and files are not on this machine.
+- **Manual pages**, and packaging for Debian, Fedora and Nix beside Arch's. A
+  [security model](docs/SECURITY_MODEL.md).
 - **Hooks** around saves and restores, a reason for every restore, and a
   notification after an unattended one.
 - **`hyprwake verify`** scores how closely the desktop matches a session.

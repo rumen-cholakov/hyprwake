@@ -6,6 +6,7 @@
 //! reopened explicitly with `--profile-directory`.
 
 use crate::config::{BrowserConfig, BrowserKind};
+use crate::provider::ProviderSpec;
 use crate::session::BrowserProfile;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -82,6 +83,20 @@ pub fn known_browsers() -> HashMap<String, BrowserConfig> {
         )
     }));
     out
+}
+
+/// Whether windows of `class` are those of a Chromium browser, declared as one
+/// or not. `spec` is what handles the class.
+pub fn is_chromium(class: &str, spec: &ProviderSpec) -> bool {
+    let known = |class: &str| {
+        let browser = known_browsers().remove(class);
+        browser.is_some_and(|b| b.kind == BrowserKind::Chromium)
+    };
+    matches!(spec, ProviderSpec::Chromium(_))
+        || known(class)
+        // Chromium itself, started without its launcher.
+        || class == "chromium-browser"
+        || crate::webapp::parse(class).is_some()
 }
 
 /// Where this browser keeps the list of its profiles.

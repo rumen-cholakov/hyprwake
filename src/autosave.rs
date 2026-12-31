@@ -183,6 +183,17 @@ pub fn watch(
         Duration::from_secs(config.general.recheck_secs),
         Instant::now(),
     );
+    // What happened before the first event is known to nobody, such as while
+    // a watcher that died was away. Not at a login: until the restore had its
+    // turn, what is stored is better than what is open.
+    match crate::session::load_session(name, sessions_dir) {
+        Ok(stored) if stored.instance != current().instance() => {
+            if current().after_a_crash() {
+                recover(&stored, config);
+            }
+        }
+        _ => schedule.on_event(Instant::now(), Utc::now()),
+    }
     let mut watched = Watched::default();
     let mut look = Some(Instant::now());
     loop {
@@ -219,6 +230,36 @@ pub fn watch(
             }
             tick(due, &mut schedule, name, sessions_dir, config);
         }
+    }
+}
+
+/// A login restores through its hook or your compositor's configuration. What
+/// comes back after a crash runs neither.
+fn recover(stored: &crate::session::Session, config: &Config) {
+    let lost = crate::text::count(stored.clients.len(), "window");
+    if !config.restore.after_crash {
+        crate::notify::send(
+            &format!("{} crashed", current().name()),
+            &format!(
+                "The session it had, {lost}, is kept. To bring it back: \
+                 hyprwake restore --reason crash"
+            ),
+        );
+        return;
+    }
+    log(format!("watch: restoring {lost} after a crash"));
+    let restore = std::env::current_exe().and_then(|hyprwake| {
+        std::process::Command::new(hyprwake)
+            .args(["restore", "--reason", "crash", "--", &stored.name])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    });
+    match restore {
+        // It says itself how it went.
+        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+        Err(e) => log(format!("watch: could not restore: {e}")),
     }
 }
 

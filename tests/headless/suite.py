@@ -358,6 +358,7 @@ def a_program_that_restarts_itself():
         return {c["title"]: c["workspace"]["name"] for c in clients() if c["class"] == "web"}
 
     launch("other", 1)
+    do("hl.dsp.focus({ workspace = '1' })")  # where new windows open
     w = watching()
     try:
         server = web(titles.get)
@@ -653,6 +654,34 @@ def contexts_that_are_busy_or_stay():
 
 
 @case
+def a_watcher_that_was_away():
+    """What changed before a watcher started is saved, but not over the session of the last login."""
+    config("", "debounce_ms = 200\n")
+    launch("a", 1)
+    wake("save")
+    launch("b", 1)
+    classes = lambda: sorted(c["class"] for c in stored("latest")["clients"])
+    w = watching()
+    try:
+        wait("a save", lambda: classes() == ["a", "b"])
+    finally:
+        w.terminate()
+        w.wait()
+    session = stored("latest")
+    session["instance"] = "the login before"
+    with open("/run/w/data/hyprwake/sessions/latest.json", "w") as f:
+        json.dump(session, f)
+    launch("c", 1)
+    w = watching()
+    try:
+        time.sleep(1.5)
+        assert classes() == ["a", "b"], "saved before the restore had its turn"
+    finally:
+        w.terminate()
+        w.wait()
+
+
+@case
 def a_moment_from_a_menu():
     config("", "debounce_ms = 200\nsave_drop_fraction = 0\n")
     w = watching()
@@ -766,7 +795,7 @@ def web_apps():
     """A browser with a web app comes back as both, with its tabs."""
     if subprocess.run(["which", "chromium"], capture_output=True).returncode:
         return print("skipped: no chromium")
-    config("[browsers.chromium]\nbinary = 'chromium'\nlocal_state = '/run/w/udd/Local State'\n", patience=15)
+    config("", patience=15)
     chromium = ["chromium", "--no-sandbox", "--no-first-run", "--ozone-platform=wayland", "--password-store=basic",
                 "--disable-gpu", "--user-data-dir=/run/w/udd"]
     os.makedirs("/run/w/udd/Default")
@@ -798,6 +827,94 @@ def web_apps():
     wake("restore")
     wait("both pages", lambda: titles() == pages, 10)
     assert window(site)["workspace"]["name"] == "4", shape()
+
+
+@case
+def firefox():
+    """Two windows of one Firefox profile and one of another come back, each to its workspace."""
+    if subprocess.run(["which", "firefox"], capture_output=True).returncode:
+        return print("skipped: no firefox")
+    config("", patience=20)
+    prefs = {"browser.startup.page": 3, "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False,
+             "browser.startup.homepage_override.mstone": "ignore", "datareporting.policy.dataSubmissionEnabled": False,
+             "termsofuse.bypassNotification": True, "browser.sessionstore.interval": 1000}
+
+    def titles():
+        return {c["title"].split(" \u2014 ")[0]: c["workspace"]["name"] for c in clients() if c["class"] == "firefox"}
+
+    # The way Firefox starts what its profile manager made: by path.
+    for name, pages in (("one", (1, 2)), ("two", (3,))):
+        os.makedirs(f"/run/w/fx/{name}")
+        with open(f"/run/w/fx/{name}/user.js", "w") as f:
+            f.writelines(f"user_pref({json.dumps(k)}, {json.dumps(v)});\n" for k, v in prefs.items())
+        args = []
+        for n in pages:
+            with open(f"/run/w/page{n}.html", "w") as f:
+                f.write(f"<title>page {n}</title>page {n}")
+            args += ["--new-window", f"file:///run/w/page{n}.html"]
+        subprocess.Popen(["firefox", "--no-remote", "--profile", f"/run/w/fx/{name}", *args],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wait("Firefox", lambda: {"page 1", "page 2", "page 3"} <= set(titles()), 30)
+    for page, ws in (("page 2", 4), ("page 3", 5)):
+        address = next(c["address"] for c in clients() if c["title"].startswith(page))
+        do(f"hl.dsp.window.move({{ workspace = '{ws}', follow = false, window = 'address:{address}' }})")
+    time.sleep(2)
+    before = titles()
+    assert before == {"page 1": "1", "page 2": "4", "page 3": "5"}, before
+    wake("close", "--all")
+    assert clients() == []
+    rewrite("latest", lambda c, client: client["launch"].update(argv=client["launch"]["argv"][:4]))
+    said = wake("restore")
+    wait("all pages", lambda: titles() == before, 10)
+    assert "saved order" not in said, said  # by their titles, not by luck
+
+
+@case
+def over_ssh():
+    """A terminal reconnects to a real ssh server, after asking, and `send` stores a session through it."""
+    config("[adapters]\nenable = ['ssh']\n[share]\nhost = 'laptop'\n")
+    ssh = "/run/w/ssh"
+    there = f"{ssh}/home"
+    os.makedirs(there)
+    for key in ("host", "me"):
+        subprocess.run(["ssh-keygen", "-qt", "ed25519", "-N", "", "-f", f"{ssh}/{key}"], check=True)
+    with open(f"{ssh}/sshd_config", "w") as f:
+        f.write(f"Port 2222\nListenAddress 127.0.0.1\nHostKey {ssh}/host\nAuthorizedKeysFile {ssh}/me.pub\n"
+                f"StrictModes no\nUsePAM no\nPidFile none\n"
+                f"SetEnv HOME={there} PATH=/run/bin:/usr/bin XDG_DATA_HOME={there}/data\n")
+    with open(f"{ssh}/config", "w") as f:
+        f.write(f"Host desk\nHostName 127.0.0.1\nPort 2222\nIdentityFile {ssh}/me\nUserKnownHostsFile {ssh}/known\n"
+                "StrictHostKeyChecking accept-new\n"
+                # The group a server gives a terminal to does not exist in here.
+                "RequestTTY no\n")
+    server = subprocess.Popen(["/usr/bin/sshd", "-De", "-f", f"{ssh}/sshd_config"], stderr=open(f"{ssh}/log", "w"))
+    try:
+        wait("sshd", lambda: "listening" in open(f"{ssh}/log").read())
+        do(f"hl.dsp.exec_cmd([[foot --app-id=foot ssh -F {ssh}/config desk]], {{ workspace = '3 silent' }})")
+
+        def logins():
+            return open(f"{ssh}/log").read().count("Accepted publickey")
+
+        wait("the connection", lambda: logins() == 1, 10)
+        time.sleep(0.5)
+        wake("save", "t")
+        close("foot")
+        wake("restore", "t")
+        time.sleep(1)
+        assert logins() == 1, "it connected without asking"
+        assert window("foot")["workspace"]["name"] == "3"
+        # There is no keyboard in here, so the answer goes to the same command outside of the terminal.
+        argv = stored("t")["clients"][0]["launch"]["argv"]
+        subprocess.run(argv[argv.index("hyprwake"):], input="\n", text=True, timeout=10, stdout=subprocess.DEVNULL)
+        assert logins() == 2
+        with open("/run/w/config/hyprwake/config.toml", "a") as f:
+            f.write(f"send = ['ssh', '-F', '{ssh}/config', '{{host}}', 'hyprwake', 'import', '-', '--yes', '--force']\n")
+        print(wake("send", "desk", "t"))
+        with open(f"{there}/data/hyprwake/sessions/t.json") as f:
+            assert json.load(f)["clients"][0]["class"] == "foot"
+    finally:
+        server.terminate()
+        server.wait()
 
 
 @case

@@ -341,6 +341,15 @@ impl Compositor for Hyprland {
         instance()
     }
 
+    fn after_a_crash(&self) -> bool {
+        // `start-hyprland` watches over it, and starts it again like this.
+        socket_path("hyprland.lock")
+            .and_then(|lock| std::fs::read_to_string(lock).ok())
+            .and_then(|lock| lock.lines().next()?.trim().parse::<i32>().ok())
+            .and_then(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).ok())
+            .is_some_and(|argv| argv.split(|b| *b == 0).any(|arg| arg == b"--safe-mode"))
+    }
+
     fn windows(&self) -> Result<Vec<Window>, CompositorError> {
         self.json("clients")
     }

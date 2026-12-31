@@ -248,8 +248,8 @@ def watcher():
         except OSError:
             return {}
 
-    wait("both to be saved", lambda: saved().keys() == {"a", "b"})
-    assert saved() == {"a": "winit:1", "b": "winit:2"}, saved()
+    # It opens on 1 and is then moved, which may be two saves.
+    wait("both to be saved", lambda: saved() == {"a": "winit:1", "b": "winit:2"})
     do("move-window-to-workspace", "--window-id", ident("b"), "--focus", "false", 1)
     wait("the move to be saved", lambda: saved().get("b") == "winit:1")
     watch.terminate()

@@ -189,6 +189,10 @@ pub trait Compositor {
     fn instance(&self) -> Option<String> {
         None
     }
+    /// Whether it was started because the one before it crashed.
+    fn after_a_crash(&self) -> bool {
+        false
+    }
     fn windows(&self) -> Asked<Vec<Window>>;
     fn outputs(&self) -> Asked<Vec<Output>>;
     /// How its workspaces are tiled, or what is needed to work that out.

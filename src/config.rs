@@ -167,6 +167,10 @@ pub struct RestoreConfig {
     /// itself, as browsers do to update, back on their workspaces.
     #[serde(default = "default_true")]
     pub follow_restarts: bool,
+    /// Restore by itself when the compositor is back after a crash, and not
+    /// only say how to.
+    #[serde(default)]
+    pub after_crash: bool,
     /// One desktop notification saying how an unattended restore went.
     #[serde(default = "default_true")]
     pub notify: bool,
@@ -192,6 +196,7 @@ impl Default for RestoreConfig {
             layout_min_confidence: default_layout_min_confidence(),
             groups: GroupMode::default(),
             follow_restarts: true,
+            after_crash: false,
             notify: true,
         }
     }

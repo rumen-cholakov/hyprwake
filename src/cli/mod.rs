@@ -17,8 +17,8 @@ use std::process::ExitCode;
 #[command(
     name = "hyprwake",
     version,
-    about = "Save and restore Hyprland sessions",
-    long_about = "Save and restore Hyprland sessions: which windows were open, on which \
+    about = "Save and restore Hyprland, sway and niri sessions",
+    long_about = "Save and restore Hyprland, sway and niri sessions: which windows were open, on which \
                   workspace, which directory each terminal was in and what it was running."
 )]
 struct Cli {
@@ -60,6 +60,7 @@ enum Commands {
     },
     /// The desktops a session went through, to go back to
     History {
+        /// Session name (default: the configured default session)
         name: Option<String>,
         /// How many to show
         #[arg(short = 'n', long, default_value_t = 20)]
@@ -69,6 +70,7 @@ enum Commands {
     },
     /// Compare a saved session with the current desktop
     Diff {
+        /// Session name (default: the configured default session)
         name: Option<String>,
         /// Compare it as it was at a time: 17:00, "yesterday 17:00", 2h
         #[arg(long, value_name = "TIME")]
@@ -79,12 +81,16 @@ enum Commands {
     },
     /// Score how closely the desktop matches a saved session
     Verify {
+        /// Session name (default: the configured default session)
         name: Option<String>,
         #[arg(long)]
         json: bool,
     },
     /// Edit a saved session in $EDITOR
-    Edit { name: Option<String> },
+    Edit {
+        /// Session name (default: the configured default session)
+        name: Option<String>,
+    },
     /// Delete a saved session
     Delete { name: String },
     /// Write a session to take to another machine, encrypted
@@ -106,13 +112,17 @@ enum Commands {
     },
     /// Save whenever the window layout settles (event-driven)
     Watch {
+        /// Session name (default: the configured default session)
         name: Option<String>,
         /// Stop a watcher that is already running and take over
         #[arg(long)]
         replace: bool,
     },
     /// Save on a fixed interval
-    Daemon { name: Option<String> },
+    Daemon {
+        /// Session name (default: the configured default session)
+        name: Option<String>,
+    },
     /// Timestamped snapshots on a systemd timer
     Autosave {
         /// Snapshot now and rotate old autosaves

@@ -6,7 +6,7 @@
 //! update, brings all its windows back to one workspace. The watcher, which
 //! sees every window, puts both where they belong.
 
-use crate::compositor::{Compositor, Window};
+use crate::compositor::{Action, Compositor, Window};
 use crate::logging::log;
 use crate::matching;
 use crate::restore::{needs_placement, placement};
@@ -44,6 +44,10 @@ pub struct Late {
     pub client: SessionClient,
     /// What a window of it is marked with, where the compositor can.
     pub mark: String,
+    /// The monitor its workspace belongs on, if that is attached. No window
+    /// is there to hold the workspace, so the restore could not move it.
+    #[serde(default)]
+    pub monitor: Option<String>,
 }
 
 /// Leave word for the watcher. Nothing to wait for clears it.
@@ -120,8 +124,16 @@ pub struct Watched {
     open: Option<Vec<Window>>,
     /// Windows that went together with the rest of their process.
     gone: Vec<Gone>,
-    /// Windows that came, by address, and when.
-    came: Vec<(String, DateTime<Utc>)>,
+    /// Windows that came, and when.
+    came: Vec<(Id, DateTime<Utc>)>,
+}
+
+/// Its address alone does not tell a window from the one before: Hyprland
+/// has the next window where the last one to close was.
+type Id = (String, i32);
+
+fn id(window: &Window) -> Id {
+    (window.address.clone(), window.pid)
 }
 
 struct Gone {
@@ -137,22 +149,19 @@ fn restart() -> Duration {
 impl Watched {
     /// Take in what is open now. Cheap enough for every event.
     pub fn look(&mut self, live: &[Window], now: DateTime<Utc>) {
-        let there: HashSet<&str> = live.iter().map(|w| w.address.as_str()).collect();
+        let there: HashSet<Id> = live.iter().map(id).collect();
         let before = self.open.replace(live.to_vec());
         let Some(before) = before else { return };
-        let known: HashSet<&str> = before.iter().map(|w| w.address.as_str()).collect();
-        for window in live.iter().filter(|w| !known.contains(w.address.as_str())) {
-            self.came.push((window.address.clone(), now));
-        }
-        let left = before
-            .iter()
-            .filter(|w| !there.contains(w.address.as_str()));
+        let known: HashSet<Id> = before.iter().map(id).collect();
+        let new = live.iter().map(id).filter(|new| !known.contains(new));
+        self.came.extend(new.map(|new| (new, now)));
+        let left = before.iter().filter(|w| !there.contains(&id(w)));
         self.gone.extend(left.map(|window| Gone {
             window: window.clone(),
             at: now,
         }));
         self.gone.retain(|g| now - g.at < restart());
-        self.came.retain(|(a, _)| there.contains(a.as_str()));
+        self.came.retain(|(came, _)| there.contains(came));
     }
 
     /// Of the windows that came since this was last asked, those of a program
@@ -178,7 +187,7 @@ impl Watched {
                 .zip(gone.iter().map(|g| g.at).min());
             let Some((last, first)) = span else { continue };
             let at_once = last - first < Duration::seconds(3);
-            let came_after = |w: &Window| came.iter().any(|(a, at)| *a == w.address && *at >= last);
+            let came_after = |w: &Window| came.iter().any(|(a, at)| *a == id(w) && *at >= last);
             let back: Vec<&Window> = live
                 .iter()
                 .filter(|w| w.class == *class && came_after(w))
@@ -226,12 +235,28 @@ fn as_saved(window: &Window) -> SessionClient {
     }
 }
 
-fn put(desktop: &dyn Compositor, saved: &SessionClient, window: &Window, why: &str) {
+/// `home` is the monitor to move its workspace to, if it is to be moved.
+fn put(
+    desktop: &dyn Compositor,
+    saved: &SessionClient,
+    window: &Window,
+    home: Option<&String>,
+    why: &str,
+) {
     crate::restore::unmark(desktop, window);
     if !needs_placement(saved, window) {
         return;
     }
-    for call in placement(saved, &window.address) {
+    let mut calls = placement(saved, &window.address);
+    if let Some(monitor) = home {
+        let to_its_monitor = Action::WorkspaceToMonitor {
+            workspace: saved.workspace.selector(),
+            monitor: monitor.clone(),
+        };
+        // Once the window is there to hold it, and before a position on it.
+        calls.insert(1, to_its_monitor);
+    }
+    for call in calls {
         if let Err(e) = desktop.perform(&call) {
             log(format!("{why} {} could not be placed: {e}", saved.class));
         }
@@ -241,6 +266,14 @@ fn put(desktop: &dyn Compositor, saved: &SessionClient, window: &Window, why: &s
         saved.class,
         saved.workspace.selector()
     ));
+}
+
+/// The workspaces that exist: with a window on them, or shown.
+fn in_use(desktop: &dyn Compositor, live: &[Window]) -> HashSet<String> {
+    let shown = desktop.outputs().unwrap_or_default();
+    let shown = shown.into_iter().filter_map(|o| o.active_workspace);
+    let held = live.iter().map(|w| w.workspace.clone());
+    held.chain(shown).map(|w| w.selector()).collect()
 }
 
 /// Place what came late from a restore, at once.
@@ -259,21 +292,22 @@ pub fn place_late(
     if let Some(awaited) = pending(state_dir, instance.as_deref(), now) {
         let new: Vec<&Window> = live
             .iter()
-            .filter(|w| came.iter().any(|(a, _)| *a == w.address))
+            .filter(|w| came.iter().any(|(a, _)| *a == id(w)))
             .collect();
         let also_alike = now < awaited.since + benefit_of_the_doubt();
         let found = recognised(&awaited.windows, &new, also_alike);
+        let mut opened: HashSet<String> = in_use(desktop, live);
         for (late, window) in &found {
-            put(
-                desktop,
-                &awaited.windows[*late].client,
-                new[*window],
-                "late:",
-            );
+            let Late {
+                client, monitor, ..
+            } = &awaited.windows[*late];
+            // A workspace in use by now is where you want it.
+            let opens = opened.insert(client.workspace.selector());
+            let home = monitor.as_ref().filter(|_| opens);
+            put(desktop, client, new[*window], home, "late:");
         }
         if !found.is_empty() {
-            let placed: HashSet<String> =
-                found.iter().map(|(_, w)| new[*w].address.clone()).collect();
+            let placed: HashSet<Id> = found.iter().map(|(_, w)| id(new[*w])).collect();
             came.retain(|(a, _)| !placed.contains(a));
             let left = awaited.windows.into_iter().enumerate();
             let left = left.filter(|(i, _)| !found.iter().any(|(l, _)| l == i));
@@ -288,7 +322,7 @@ pub fn place_late(
 pub fn place_restarted(watched: &mut Watched, desktop: &dyn Compositor, live: &[Window]) -> usize {
     let back = watched.restarted(live);
     for (old, new) in &back {
-        put(desktop, &as_saved(old), new, "restarted:");
+        put(desktop, &as_saved(old), new, None, "restarted:");
     }
     back.len()
 }
@@ -313,6 +347,7 @@ mod tests {
         Late {
             client,
             mark: mark.into(),
+            monitor: None,
         }
     }
 
@@ -353,6 +388,21 @@ mod tests {
         assert_eq!(
             after(&[&before, &gone, &back]),
             [("20-0".into(), 2), ("20-1".into(), 3), ("20-2".into(), 4)]
+        );
+    }
+
+    #[test]
+    fn a_window_where_a_closed_one_was_is_another_one() {
+        // All of it between two looks, and with the same addresses.
+        let before = browser(10, [2, 3, 4]);
+        let mut back = browser(20, [1, 1, 1]);
+        for (now, then) in back.iter_mut().zip(before.iter().rev()) {
+            now.address = then.address.clone();
+        }
+        let placed = after(&[&before, &back]);
+        assert_eq!(
+            placed,
+            [("10-0".into(), 4), ("10-1".into(), 3), ("10-2".into(), 2)]
         );
     }
 

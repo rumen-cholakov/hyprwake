@@ -23,6 +23,7 @@ use crate::config::Config;
 use crate::layout;
 use crate::logging::log;
 use crate::lua::shell_join;
+use crate::matching::TitleMatch;
 use crate::outcome::{Became, LayoutOutcome, WindowOutcome};
 pub use crate::plan::RestorePlan;
 use crate::plan::Step;
@@ -136,6 +137,7 @@ pub struct Prepared {
     pub plan: RestorePlan,
     session: Session,
     initial: Vec<Window>,
+    use_uwsm: bool,
 }
 
 /// Decide a restore against the desktop as it is. Changes nothing.
@@ -157,12 +159,14 @@ pub fn prepare(
         ));
         return Err(RestoreError::DesktopPopulated(initial.len()));
     }
-    let (plan, session) =
-        plan_against(session, &initial, desktop, config, opts, config.use_uwsm())?;
+    let launches = !opts.dry_run && !opts.layout_only;
+    let use_uwsm = config.use_uwsm() && (!launches || crate::uwsm::ready());
+    let (plan, session) = plan_against(session, &initial, desktop, config, opts, use_uwsm)?;
     Ok(Prepared {
         plan,
         session,
         initial,
+        use_uwsm,
     })
 }
 
@@ -182,11 +186,7 @@ impl Prepared {
             "restore: {} saved windows, launching {}{}",
             self.session.clients.len(),
             self.plan.launches,
-            if config.use_uwsm() {
-                " via uwsm-app"
-            } else {
-                ""
-            }
+            if self.use_uwsm { " via uwsm-app" } else { "" }
         ));
         let report = Executor::new(
             &self.plan,
@@ -430,6 +430,7 @@ impl<'a> Executor<'a> {
     /// Look at every window once more, and say what became of each.
     fn conclude(&mut self) {
         let live = self.windows();
+        let homes = self.homes();
         for (index, saved) in self.session.clients.iter().enumerate() {
             if !self.opts.wants(saved) {
                 continue;
@@ -453,9 +454,12 @@ impl<'a> Executor<'a> {
             if matches!(became, Became::NeverAppeared | Became::NotReopened)
                 && !self.paired.contains_key(&index)
             {
+                let workspace = target.workspace.selector();
+                let home = homes.iter().find(|(w, _)| *w == workspace);
                 self.report.awaited.push(Late {
                     client: target.clone(),
                     mark: format!("{MARK}{index}"),
+                    monitor: home.and_then(|(_, monitor)| monitor.clone()),
                 });
             }
             self.report.windows.push(WindowOutcome {
@@ -1115,6 +1119,10 @@ impl<'a> Executor<'a> {
     /// Pair windows that appeared after the launches with their saved
     /// entries, place the ones the launch rules could not reach, and arrange
     /// each workspace as soon as it is complete.
+    ///
+    /// A browser's windows appear as "Mozilla Firefox" and are "News" a
+    /// moment later. One of several is held back until its title is one that
+    /// was saved, or has had its time to be.
     fn sweep(&mut self, expect: &[usize]) {
         let mut seen: HashSet<String> = std::mem::take(&mut self.initial)
             .into_iter()
@@ -1126,6 +1134,8 @@ impl<'a> Executor<'a> {
         self.settle();
         let deadline = Instant::now() + Duration::from_secs(self.config.general.sweep_timeout_secs);
         let poll = Duration::from_millis(self.config.general.sweep_poll_ms);
+        let mut untitled: HashMap<String, Instant> = HashMap::new();
+        let title_patience = TITLE_PATIENCE.min((deadline - Instant::now()) / 2);
 
         while !pending.is_empty() && Instant::now() < deadline {
             sleep(poll);
@@ -1144,6 +1154,21 @@ impl<'a> Executor<'a> {
                 let candidates: Vec<&SessionClient> = pending.iter().map(|(_, c)| c).collect();
                 let (at, how, tied) = match self.marked_as(&window, &pending) {
                     Some(at) => (at, "its mark".to_string(), 0),
+                    None if self.reopens(&window.class) => {
+                        let Some((at, basis)) =
+                            crate::matching::best_reopened(&candidates, &window)
+                        else {
+                            continue;
+                        };
+                        let of_class = candidates.iter().filter(|c| c.class == window.class);
+                        if basis.title != TitleMatch::Exact && of_class.count() > 1 {
+                            let first = untitled.entry(window.address.clone());
+                            if first.or_insert_with(Instant::now).elapsed() < title_patience {
+                                continue;
+                            }
+                        }
+                        (at, basis.to_string(), basis.tied)
+                    }
                     None => match crate::matching::best(&candidates, &window) {
                         Some((at, basis)) => (at, basis.to_string(), basis.tied),
                         None => continue,
@@ -1209,12 +1234,13 @@ impl<'a> Executor<'a> {
             .position(|(i, _)| window.tags.iter().any(|t| is_mark(t, *i)))?;
         let saved = &pending[at].1;
         crate::matching::best(&[saved], window)?;
-        let reopens = self
-            .session
-            .clients
-            .iter()
-            .any(|c| !c.launch.spawn && c.class == saved.class);
-        (!reopens).then_some(at)
+        (!self.reopens(&saved.class)).then_some(at)
+    }
+
+    /// Whether the program with windows of this class opens some by itself.
+    fn reopens(&self, class: &str) -> bool {
+        let mut clients = self.session.clients.iter();
+        clients.any(|c| !c.launch.spawn && c.class == class)
     }
 
     fn move_workspace(
@@ -1320,6 +1346,9 @@ const SETTLED_IN: Duration = Duration::from_secs(10);
 /// How often to look while waiting for a window. Short, because the thing
 /// being waited on is usually a terminal that maps in a few milliseconds.
 const MAP_POLL_MS: u64 = 10;
+
+/// How long a window among several of a program may take to get its title.
+const TITLE_PATIENCE: Duration = Duration::from_secs(2);
 
 /// What a mark given at launch starts with; the saved window's index follows.
 const MARK: &str = "hyprwake-";

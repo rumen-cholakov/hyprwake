@@ -4,9 +4,9 @@
 [![Latest release](https://img.shields.io/github/v/release/rumen-cholakov/hyprwake?display_name=tag&sort=semver)](https://github.com/rumen-cholakov/hyprwake/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Reopen your Hyprland session after a reboot: the same windows, on the same
-workspaces, with each terminal back in the directory it was in and supported
-TUIs resumed where they can be.
+Reopen your Hyprland, sway or niri session after a reboot: the same windows, on
+the same workspaces, with each terminal back in the directory it was in and
+supported TUIs resumed where they can be.
 
 macOS calls this "reopen windows when logging back in". It is not a memory
 image — those are bound to the kernel that wrote them and die at the next
@@ -33,6 +33,8 @@ hyprwake doctor               # what would happen if you did
 | Window state | pinned, fullscreen, maximized |
 | Window groups | opt-in: rebuilt as groups, tabs in their saved order and the same one in front; separate windows otherwise |
 | Browser profiles | one window per profile, each on its own workspace — Chromium family via `Local State`, Firefox family via `profiles.ini` |
+| Web apps | as themselves, after the browser they belong to |
+| Programs without a window | those you name, such as a chat in the tray |
 | Focus | never stolen — everything is placed silently, in the background |
 
 ## How it works
@@ -52,9 +54,24 @@ their own folder's workspace — and places them explicitly. `--verbose` says
 what decided each pairing, and the report counts any that only saved order
 could decide.
 
-Saving runs off Hyprland's event socket. `hyprwake watch` saves a couple of
+A window that comes after all that, or one whose program restarts itself to
+update, is put in its place by the watcher.
+
+Saving runs off the compositor's event socket. `hyprwake watch` saves a couple of
 seconds after the layout stops changing, so a crash or a power cut costs you
 nothing, while an idle desktop writes nothing at all.
+
+### sway and niri
+
+`hyprwake` finds out which compositor it runs under. Under sway, splits, tabs,
+floating windows and the scratchpad come back; under niri, columns with their
+widths and heights, floating and fullscreen windows, and the order of
+workspaces. Two things are different on niri: a window opens in front of you
+before it can be moved to its place, and columns that showed tabs come back
+stacked, because niri does not say which did.
+
+A session saved under one compositor can be restored under another, as far as
+that one can do the same.
 
 ## Install
 
@@ -66,11 +83,15 @@ This page describes the development version. What is newer than v0.2.0 is under
 *Unreleased* in the [changelog](CHANGELOG.md).
 
 Or take the binary from a [release](https://github.com/rumen-cholakov/hyprwake/releases)
-and put it on your PATH, or build a package from the `PKGBUILD` in this repo:
+and put it on your PATH, or build a package from the `PKGBUILD` in this repo. It
+packages the release it names, so check out that release's tag first:
 
 ```sh
 makepkg -si
 ```
+
+There are also a `flake.nix`, a spec file for Fedora and settings for
+`cargo deb`; see [Packaging](#packaging).
 
 Then wire it into the desktop:
 
@@ -87,8 +108,8 @@ already gone. `doctor` says when the installed unit is from an older version;
 
 On Omarchy it also drops three hooks: restore and the watcher into
 `post-boot.d`, and an exact snapshot into `post-update.d` so the
-update-then-reboot path always has a fresh session. On plain Hyprland the same
-command prints the `autostart.lua` snippet to paste instead.
+update-then-reboot path always has a fresh session. Anywhere else the same
+command prints what to add to the startup of your compositor.
 
 Take a first snapshot so there is something to come back to:
 
@@ -129,6 +150,7 @@ hyprwake restore --dry-run --json  # the same plan, as structured actions
 hyprwake restore --max-age 7d   # skip a session older than this
 hyprwake restore --force        # restore even though windows are open
 hyprwake restore --missing-only # open only what is missing, leave the rest
+hyprwake restore --only slack   # just this class or workspace; can be repeated
 hyprwake restore --layout-only  # launch nothing, put open windows back
 hyprwake restore --topology saved  # only onto the monitors it was saved on
 hyprwake restore --at "yesterday 17:00"  # the desktop as it was then
@@ -139,6 +161,7 @@ hyprwake diff                   # what is missing, unexpected or moved, by class
 hyprwake diff --at 2h           # the same, against two hours ago
 hyprwake verify                 # score how closely the desktop matches
 hyprwake pick                   # choose a session from a menu
+hyprwake pick --history         # or a desktop from the history
 hyprwake edit NAME              # in $EDITOR; checked before it is stored
 hyprwake list -v                # saved sessions, and what is in them
 hyprwake delete NAME
@@ -169,6 +192,19 @@ hyprwake config --init          # write a config seeded from this machine
 Named sessions are ordinary snapshots you can keep: `hyprwake save work`, then
 `hyprwake restore work` whenever you want that layout back.
 
+In scripts, `restore --json` and `open --json` say what became of each window,
+and the exit code says how it went:
+
+| Code | Meaning |
+|---|---|
+| 0 | Everything worked, or there was nothing to do |
+| 1 | Nothing was done; the reason is on stderr |
+| 2 | The command line was wrong |
+| 3 | Some windows or layouts did not come back |
+
+After a 3, `restore --missing-only` tries the rest again. A plain `restore` could
+open the others twice.
+
 ### Contexts
 
 A context is a session limited to some workspaces, which opens and closes as
@@ -179,7 +215,12 @@ hyprwake save thesis -w 3 -w 4  # what is on workspaces 3 and 4
 hyprwake close thesis           # save it as it is now, close its windows
 hyprwake open thesis            # bring it back; the rest is left alone
 hyprwake switch on-call         # close the open context, open another
+hyprwake switch -               # and back
 ```
+
+A context is not closed while something runs in one of its terminals that would
+not come back, such as a build. hyprwake names what it is, and `--force` closes it
+anyway. Windows named in `[contexts] keep` always stay open.
 
 With `--project DIR` it becomes a template. Paths under that directory follow
 whichever directory you open it for:
@@ -187,7 +228,11 @@ whichever directory you open it for:
 ```sh
 hyprwake save rust-dev -w 5 --project ~/Work/hyprwake
 hyprwake open rust-dev --project ~/Work/other-crate
+hyprwake open rust-dev --branch fix-login   # in that branch's git worktree
 ```
+
+`--branch` makes the worktree if there is none, beside the project:
+`~/Work/hyprwake-fix-login`. The branch has to exist.
 
 ### History
 
@@ -229,6 +274,8 @@ hard way:
 - **The last login is set aside.** The first save of a login replaces what the
   login before it left, so that is first kept as `previous`.
 - **One restore at a time**, and nothing is saved while one runs.
+- **Three in five minutes at most**, when nobody asked for them. If something in
+  the session keeps ending it, bringing it back does not help.
 - **Everything is logged** to `~/.local/state/hyprwake/hyprwake.log`, because
   a restore that runs from a boot hook has nowhere else to complain.
 
@@ -247,6 +294,9 @@ An export is encrypted unless you pass `--plain`. It is not signed, so read
 the commands `import` shows before you accept a file. Stored sessions and the
 key in `~/.config/hyprwake/age.txt` are not encrypted; only your user can read
 them.
+
+[docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) says what is stored, what is
+run and what leaves the machine.
 
 `hyprwake support-bundle` writes a new owner-only JSON report with platform
 metadata and redacted `doctor` checks. It deliberately excludes snapshots,
@@ -273,6 +323,7 @@ recheck_secs = 300           # watch: re-capture when quiet, save if changed
 
 [launch]
 use_uwsm = true              # launch through uwsm-app (systemd scopes)
+background = ["slack"]       # save and start these even without a window
 
 [filters]
 ignore_classes = ["waybar", "wofi", "mako"]
@@ -380,6 +431,7 @@ layout = "best-effort"       # default: put each workspace's tiling back where
 # layout = "strict"          # every recorded one, however unsure
 # layout = "reading-order"   # only launch tiled windows in their saved
                              # reading order, each after the one before maps
+                             # (or [general] tiled_map_timeout_ms is over)
 # layout = "off"             # record nothing, wait for nothing
 layout_min_confidence = 0.7
 ```
@@ -441,6 +493,9 @@ confirm = ["ssh"]            # ask in the terminal before running it again
 [paths]                      # for sessions from another machine
 "~/Work" = "/data/work"      # directories that are elsewhere on this one
 
+[contexts]
+keep = ["Spotify"]           # window classes `close` and `switch` leave open
+
 [share]
 host = "laptop"              # this machine's name in a synced folder
 send = ["ssh", "{host}", "hyprwake", "import", "-", "--yes", "--force"]
@@ -453,8 +508,17 @@ post_restore = "…"           # HYPRWAKE_EVENT, HYPRWAKE_SESSION and
                              # HYPRWAKE_REASON (boot, crash, manual, update)
 ```
 
-A restore at login reports by desktop notification; `[restore] notify = false`
-turns that off.
+After a crash of Hyprland, which then starts again without your configuration, a
+notification says how to bring the session back. `[restore] after_crash = true`
+does it right away.
+
+Two more things are on, and can be turned off in `[restore]`. A restore at login
+reports by desktop notification (`notify = false`). Windows of a program that
+restarts itself go back to where they were (`follow_restarts = false`).
+
+A program in a terminal can also say itself how to reopen it, with
+`hyprwake resume-with -- COMMAND`. See
+[docs/PROVIDERS.md](docs/PROVIDERS.md#programs-that-say-it-themselves).
 
 For an application none of the built-in kinds fits, `kind = "external"`
 hands capture and relaunch to a helper program you write, speaking JSON;
@@ -467,9 +531,9 @@ table when you list any — and are read into the same providers.
 
 ## What it cannot do
 
-- **Every tiling, every time.** Hyprland does not say how windows are tiled,
-  so it is read from their geometry, and put back only where that was clear.
-  Centred master and layouts from plugins come back in reading order.
+- **Every tiling, every time.** Hyprland does not say how windows are tiled, as
+  sway and niri do. So it is read from their geometry, and put back only where
+  that was clear. Centred master and layouts from plugins come back in reading order.
   Floating windows are always exact.
 - **In-app state.** Scrollback, unsaved edits, scroll positions — except
   where a program can reopen its own session, which is what `[tui.resume]`
@@ -477,7 +541,11 @@ table when you list any — and are read into the same providers.
   restoration rides on each app's own persistence, which is better than you
   would expect: browsers restore their tabs, editors their sessions, document
   viewers their last file. True per-window state restoration needs the Wayland
-  `xdg-session-management` protocol, which Hyprland does not implement yet.
+  `xdg-session-management` protocol, which none of the three compositors has built
+  in yet.
+- **A tiled window resized seconds before you log out** may come back in its old
+  size. Hyprland announces no resizes, so they are seen at the next change or
+  within five minutes, and by the last save if your windows are still open then.
 - **Programs that cannot be found again.** When `/proc` says nothing useful,
   the application's `.desktop` file is used. If there is none either, `doctor`
   names the window.
@@ -485,23 +553,26 @@ table when you list any — and are read into the same providers.
 
 ## Where it is going
 
-[docs/ROADMAP.md](docs/ROADMAP.md): confirming the opt-ins on real hardware so
-they can become defaults, then other compositors, and the native session
-protocol when Hyprland grows it.
+[docs/ROADMAP.md](docs/ROADMAP.md): more real machines, so that the opt-ins can
+become defaults, and the native session protocol as compositors grow it.
 
 ## Development
 
 ```sh
 cargo test        # no compositor required
 cargo clippy --all-targets
-tests/headless/run.sh   # round trips in a real Hyprland that nobody can see
+tests/headless/run.sh        # round trips in a real Hyprland nobody can see
+tests/headless/run.sh sway   # in sway
+tests/headless/run.sh niri   # in niri
 ```
 
 The compositor and `/proc` both sit behind traits with test doubles, so
 capture, restore, matching and the sweep are all exercised without a running
-Hyprland. The headless suite covers what a double cannot: each case starts a
-compositor of its own in a sandbox, without a window on your screen. It needs
-Hyprland, cage, bubblewrap, foot, python, a C compiler and a GPU.
+compositor. The headless suites cover what a double cannot: each case starts a
+compositor of its own in a sandbox, without a window on your screen. They need
+the compositor, cage, bubblewrap, foot, python and a C compiler. CI runs them
+too. `tests/vm` boots a virtual machine for what a sandbox cannot do: power
+cuts, reboots and monitors with a serial number.
 
 ### Keeping the installed copy current
 
@@ -539,11 +610,23 @@ source tarballs, so OPR can detect a later release and prepare the checksum
 bump automatically. Submitting is a pull request there, and acceptance is the
 Omarchy team's call.
 
-To produce the submission directory for a tag:
+To produce the submission directory for an Omarchy release:
 
 ```sh
 scripts/opr-bundle.sh v0.2.0
 ```
+
+For the others, which are not published anywhere yet:
+
+| | |
+|---|---|
+| Debian, Ubuntu | `cargo build --release && scripts/dist-files.sh target/release/hyprwake target/dist && cargo deb --no-build` |
+| Fedora | `make -f .copr/Makefile srpm outdir=.`, which is also what COPR runs |
+| Nix | `nix run github:rumen-cholakov/hyprwake` |
+
+`scripts/dist-files.sh` writes the manual pages and shell completions, which
+every package includes. CI builds and installs all three when something about
+the packaging changes.
 
 ## Credits
 

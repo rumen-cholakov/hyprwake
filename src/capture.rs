@@ -326,16 +326,17 @@ fn launch_argv(
     }
     match resolution.spec {
         ProviderSpec::Terminal(term) => terminal_argv(client, process, config, term).map(plain),
-        ProviderSpec::Chromium(_) => {
+        ProviderSpec::Chromium(_) | ProviderSpec::Firefox(_) | ProviderSpec::Command(_) => {
             let command = resolution.command();
             let argv = replayed_argv(client, process, &command)?;
-            Some(plain(match command.binary {
-                Some(_) => argv,
-                None => crate::packaging::by_launcher(argv, client.pid, process),
+            // Other programs a browser started have its launcher in their
+            // environment too.
+            let own = crate::browsers::is_chromium(&client.class, resolution.spec);
+            Some(plain(if own && command.binary.is_none() {
+                crate::packaging::by_launcher(argv, client.pid, process)
+            } else {
+                argv
             }))
-        }
-        ProviderSpec::Firefox(_) | ProviderSpec::Command(_) => {
-            replayed_argv(client, process, &resolution.command()).map(plain)
         }
         ProviderSpec::External(external) => {
             external_launch(client, process, resolution.key, external)
@@ -473,7 +474,26 @@ fn replayed_argv(
     if argv.is_empty() {
         return None;
     }
+    let cwd = || process.cwd(client.pid);
+    name_files_in_full(&mut argv, cwd);
     Some(argv)
+}
+
+/// `zathura paper.pdf` works only where it was typed, and a window is not
+/// reopened there. Only what looks like a file and is one: a program's
+/// subcommand can be called what a directory is.
+fn name_files_in_full(argv: &mut [String], cwd: impl Fn() -> Option<std::path::PathBuf>) {
+    let maybe = |a: &str| !a.starts_with(['-', '/', '~']) && a.contains(['.', '/']);
+    if !argv.iter().skip(1).any(|a| maybe(a)) {
+        return;
+    }
+    let Some(cwd) = cwd() else { return };
+    for arg in argv.iter_mut().skip(1).filter(|a| maybe(a)) {
+        let path = cwd.join(&*arg);
+        if path.exists() {
+            *arg = path.to_string_lossy().into_owned();
+        }
+    }
 }
 
 /// Recover an argv that the process flattened into one blob.
@@ -724,6 +744,21 @@ mod tests {
         assert_eq!(focus(Some("")), [-1, 0], "closed");
         assert_eq!(focus(Some("special:magic")), [0, 0], "open");
         assert_eq!(focus(None), [0, 0], "nobody says");
+    }
+
+    #[test]
+    fn a_file_named_from_where_the_program_stood_is_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.pdf"), "").unwrap();
+        std::fs::create_dir(dir.path().join("sync")).unwrap();
+        let argv = ["zathura", "--x=a.pdf", "a.pdf", "b.pdf", "sync", "/a.pdf"];
+        let mut argv = argv.map(String::from);
+        name_files_in_full(&mut argv, || Some(dir.path().to_path_buf()));
+        let full = dir.path().join("a.pdf").display().to_string();
+        assert_eq!(
+            argv,
+            ["zathura", "--x=a.pdf", &full, "b.pdf", "sync", "/a.pdf"]
+        );
     }
 
     #[test]

@@ -245,7 +245,7 @@ pub fn busy(
 pub fn end_browsers<'a>(windows: &[&'a Window], config: &Config) -> Vec<&'a Window> {
     let providers = ProviderSet::from_config(config);
     let browser =
-        |w: &Window| matches!(providers.resolve(&w.class).spec, ProviderSpec::Chromium(_));
+        |w: &Window| crate::browsers::is_chromium(&w.class, providers.resolve(&w.class).spec);
     let pids: HashSet<i32> = windows
         .iter()
         .filter(|w| browser(w))

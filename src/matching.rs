@@ -21,6 +21,9 @@
 //!    shares nothing and so changes nothing.
 //! 4. **saved order**, which is what remains when nothing above separates
 //!    candidates. Such a pairing is reported as a guess.
+//!
+//! For windows that a program reopens by itself, as browsers do, 2 and 3
+//! change places.
 
 use crate::compositor::Window;
 use crate::session::SessionClient;
@@ -57,13 +60,27 @@ pub enum TitleMatch {
 
 /// The best saved entry in `pending` for `window`, as an index into it.
 pub fn best(pending: &[&SessionClient], window: &Window) -> Option<(usize, Basis)> {
+    choose(pending, window, |rank| *rank)
+}
+
+/// The same for a window that its program reopened by itself. Those all open
+/// on the workspace in view, so being there says less than the title does.
+pub fn best_reopened(pending: &[&SessionClient], window: &Window) -> Option<(usize, Basis)> {
+    choose(pending, window, |r| (r.by, r.title, r.same_workspace))
+}
+
+fn choose<K: Ord>(
+    pending: &[&SessionClient],
+    window: &Window,
+    key: impl Fn(&Rank) -> K,
+) -> Option<(usize, Basis)> {
     let mut found: Option<(usize, Rank)> = None;
     let mut tied = 0;
     for (i, saved) in pending.iter().enumerate() {
         let Some(rank) = rank(saved, window) else {
             continue;
         };
-        match found.as_ref().map(|(_, best)| rank.cmp(best)) {
+        match found.as_ref().map(|(_, best)| key(&rank).cmp(&key(best))) {
             None | Some(Ordering::Greater) => {
                 found = Some((i, rank));
                 tied = 0;
@@ -381,6 +398,19 @@ mod tests {
             let got = pick(&pending, &window).map(|(i, _)| i);
             assert_eq!(got, want, "{name}");
         }
+    }
+
+    #[test]
+    fn a_reopened_window_goes_by_its_title_before_its_workspace() {
+        let pending = [saved("web", 1, "News - Web"), saved("web", 4, "Mail - Web")];
+        let refs: Vec<&SessionClient> = pending.iter().collect();
+        let at = |title| best_reopened(&refs, &live("web", "web", 1, title)).unwrap();
+        assert_eq!(at("Mail - Web").0, 1);
+        assert_eq!(at("Other - Web").0, 0, "nothing else to go by");
+        assert_eq!(
+            best(&refs, &live("web", "web", 1, "Mail - Web")).unwrap().0,
+            0
+        );
     }
 
     #[test]

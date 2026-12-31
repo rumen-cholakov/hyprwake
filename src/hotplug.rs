@@ -5,7 +5,7 @@
 //! has the last desktop these same monitors were part of.
 
 use crate::compositor::Action;
-use crate::compositor::{Compositor, Output};
+use crate::compositor::{Compositor, Output, Window};
 use crate::config::{Config, MonitorProfile};
 use crate::history;
 use crate::logging::log;
@@ -81,6 +81,7 @@ pub fn rearrange(desktop: &dyn Compositor, name: &str, sessions_dir: &Path, conf
     match seen {
         Some(session) => {
             let moved = put_back(desktop, &session, &monitors);
+            bring_along(desktop, &monitors);
             log(format!(
                 "hotplug: {} attached; {moved} workspaces moved back to how they were {}",
                 set.join(" + "),
@@ -147,6 +148,38 @@ fn put_back(desktop: &dyn Compositor, session: &Session, live: &[Output]) -> usi
     moved
 }
 
+/// Move floating windows that stayed behind to the monitor their workspace is
+/// on. Hyprland 0.56 gives a monitor its workspaces back by itself, and leaves
+/// such a window where it was on the other one.
+fn bring_along(desktop: &dyn Compositor, monitors: &[Output]) {
+    let windows = desktop.windows().unwrap_or_default();
+    let floating = |w: &&Window| w.floating && w.is_restorable() && !w.workspace.is_special();
+    for window in windows.iter().filter(floating) {
+        let middle = [0, 1].map(|i| window.at[i] + window.size[i] / 2);
+        let own = monitors.iter().find(|m| m.id == window.monitor);
+        let under = monitors.iter().find(|m| m.contains(middle));
+        let (Some(own), Some(under)) = (own, under) else {
+            continue;
+        };
+        // Monitors can mirror each other, or overlap.
+        if own.contains(middle) {
+            continue;
+        }
+        let at = [
+            window.at[0] - under.x + own.x,
+            window.at[1] - under.y + own.y,
+        ];
+        let window_id = window.address.clone();
+        match desktop.perform(&Action::MoveTo {
+            window: window_id,
+            at,
+        }) {
+            Ok(()) => log(format!("hotplug: {} moved to {}", window.class, own.name)),
+            Err(e) => log(format!("hotplug: {}: {e}", window.class)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +221,30 @@ mod tests {
             hypr.calls(),
             ["hl.dsp.workspace.move({ workspace = '3', monitor = 'DP-2' })"]
         );
+    }
+
+    #[test]
+    fn a_floating_window_left_behind_follows_its_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        history::record(&docked(), &history::dir_for(dir.path()), 14).unwrap();
+        let live = monitors("docked");
+        let [panel, dell] = ["eDP-1", "DP-1"].map(|n| live.iter().find(|m| m.name == n).unwrap());
+        let (panel, dell) = (panel.clone(), dell.clone());
+        let mut windows = crate::diff::as_desktop(&docked());
+        windows[0].monitor = panel.id;
+        windows[1].monitor = dell.id;
+        for w in &mut windows {
+            w.floating = true;
+            w.at = [panel.x + 100, panel.y + 50];
+            w.size = [200, 100];
+        }
+        let mut hypr = MockHyprland::new(vec![windows]);
+        hypr.monitors = live;
+        rearrange(&hypr, "latest", dir.path(), &Config::default());
+        let calls = hypr.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        let there = format!("x = {}, y = {}", dell.x + 100, dell.y + 50);
+        assert!(calls[0].contains(&there), "{calls:?}");
     }
 
     #[test]

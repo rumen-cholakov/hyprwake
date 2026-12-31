@@ -40,6 +40,7 @@ pub enum OnOff {
 
 #[derive(clap::Args)]
 pub struct RestoreArgs {
+    /// Session name (default: the configured default session)
     name: Option<String>,
     /// Print what would happen, dispatch nothing; -v shows each dispatch
     #[arg(short, long)]
