@@ -5,11 +5,13 @@
 # output, so it is nested in cage, which wlroots can run with no output at
 # all. The shim is for cage offering an older xdg_wm_base than Hyprland asks.
 [ -f "$XDG_CONFIG_HOME/hypr/hyprland.lua" ] || cp /run/hl/hyprland.lua "$XDG_CONFIG_HOME/hypr/"
+# Hyprland needs the shim too where there is no GPU, and only there.
+own=(-u LD_PRELOAD); case $HL_RENDER in */card*) own=() ;; esac
 cc -shared -fPIC -o /tmp/shim.so /run/hl/shim.c -ldl || exit 1
 LD_LIBRARY_PATH=/run/x/usr/lib LD_PRELOAD=/tmp/shim.so \
   WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 \
-  WLR_RENDERER=${HL_RENDER:+gles2} WLR_RENDER_DRM_DEVICE=$HL_RENDER \
-  cage -- env -u LD_LIBRARY_PATH -u LD_PRELOAD Hyprland >/run/w/hyprland.log 2>&1 &
+  WLR_RENDERER=${HL_RENDER:+gles2} WLR_RENDER_DRM_DEVICE=$HL_RENDER WLR_RENDERER_ALLOW_SOFTWARE=1 \
+  cage -- env -u LD_LIBRARY_PATH "${own[@]}" Hyprland >/run/w/hyprland.log 2>&1 &
 for _ in $(seq 100); do
   sig=$(ls /run/n/hypr 2>/dev/null | head -1)
   [ -n "$sig" ] && HYPRLAND_INSTANCE_SIGNATURE=$sig hyprctl version >/dev/null 2>&1 && break

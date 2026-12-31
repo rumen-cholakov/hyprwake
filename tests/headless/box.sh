@@ -11,6 +11,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$work"/{home,config/hypr,state,data,cache}
 gpu=()
 render=${HEADLESS_RENDER:-$(ls /dev/dri/renderD* 2>/dev/null | tail -1)}
+# No GPU but vgem: Mesa in software allocates on its card node only, see shim.c.
+case $(readlink -f "/sys/class/drm/${render##*/}") in
+  */vgem/drm/render*) render=/dev/dri/$(cd "/sys/class/drm/${render##*/}/device/drm" && echo card*) ;;
+esac
 [ -n "$render" ] && gpu=(--dev-bind "$render" "$render")
 # A tree with cage and its libraries, for a machine that has none installed.
 extra=()
