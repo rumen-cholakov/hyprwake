@@ -272,7 +272,14 @@ ignores it and follows its own "On startup" setting. With several profiles
 mapped, set each to "Continue where you left off"
 (`session.restore_on_startup = 1`) — measured to restore a profile opened
 second — and `doctor` names any mapped profile that would open a New Tab
-page instead. Firefox has no equivalent switch — only its
+page instead.
+
+Firefox needs no profile mapping: each of its profiles is a process of its own,
+started again as it was. That includes profiles made in its new profile
+manager, which are not in `profiles.ini` and are started by path. All its
+windows come back if its own setting says "Open previous windows and tabs"
+(tested with Firefox 158: two profiles, three windows, three workspaces).
+Firefox has no equivalent switch — only its
 `browser.startup.page` preference — so the option does not exist for
 `kind = "firefox"`.
 
@@ -348,6 +355,37 @@ without an entry in the lock is one of your own.
 
 It fetches nothing. The hash says that a file is the one you agreed to, not
 who wrote it.
+
+Do not delete `adapters.lock`. Without it, every file in the folder counts as
+one of your own, and is on.
+
+## Programs that say it themselves
+
+A program in a terminal, or a hook of it, can say how to reopen it:
+
+```sh
+hyprwake resume-with -- agent --resume "$SESSION_ID"
+```
+
+This stands for the process that ran the command (`--pid` names another), in
+the directory it was run in, for as long as that process runs. It goes before
+any resume rule. Without a command it takes back what was said. Programs in
+`[tui] confirm` are still asked about.
+
+In a hook, the process that runs it may be a shell that ends right after. Name
+the program with `--pid`, for example `--pid "$PPID"`.
+
+## Web apps
+
+A web app (`chrome --app=…`) shares the process of its browser. It is saved with
+a command of its own and started after the browser: one that comes first
+costs the browser its tabs. The address is read from the window class, which
+does not have all of it: `https://example.com/a?b=c` comes back as
+`https://example.com/a`, and a `_` in the path as a `/`. An app you installed from its `.desktop` file comes back
+exactly.
+
+Chromium browsers are started by the script that started them, such as
+`/usr/bin/chromium`. Without what it sets, the windows have another class.
 
 ## External providers
 
