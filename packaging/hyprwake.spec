@@ -1,5 +1,5 @@
 Name:           hyprwake
-Version:        0.2.0
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Save and restore Hyprland, sway and niri sessions
 License:        MIT
@@ -56,5 +56,5 @@ install -Dpm0644 target/dist/hyprwake.fish %{buildroot}%{_datadir}/fish/vendor_c
 %{_datadir}/fish/vendor_completions.d/hyprwake.fish
 
 %changelog
-* Wed Dec 30 2026 Rumen Cholakov <https://github.com/rumen-cholakov> - 0.2.0-1
+* Thu Dec 31 2026 Rumen Cholakov <https://github.com/rumen-cholakov> - 0.3.0-1
 - First package

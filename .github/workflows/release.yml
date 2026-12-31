@@ -92,6 +92,8 @@ jobs:
             found && /^## / { exit }
             found { print }
           ' CHANGELOG.md > changes.md
+          # Its links are relative to the repository, and a release page is not in it.
+          sed -Ei "s#\]\((docs/|README|tests/)#](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/\1#g" changes.md
 
           if [ ! -s changes.md ]; then
             echo "no CHANGELOG section for $version" >&2
@@ -135,7 +137,7 @@ jobs:
           echo "----- release notes -----"
           cat notes.md
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.TAG }}
           body_path: notes.md

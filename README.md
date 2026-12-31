@@ -76,10 +76,10 @@ that one can do the same.
 ## Install
 
 ```sh
-cargo install --git https://github.com/rumen-cholakov/hyprwake --tag v0.2.0
+cargo install --git https://github.com/rumen-cholakov/hyprwake --tag v0.3.0
 ```
 
-This page describes the development version. What is newer than v0.2.0 is under
+On `main`, this page can be ahead of the last release. What is newer is under
 *Unreleased* in the [changelog](CHANGELOG.md).
 
 Or take the binary from a [release](https://github.com/rumen-cholakov/hyprwake/releases)
@@ -616,7 +616,7 @@ Omarchy team's call.
 To produce the submission directory for an Omarchy release:
 
 ```sh
-scripts/opr-bundle.sh v0.2.0
+scripts/opr-bundle.sh v0.3.0
 ```
 
 For the others, which are not published anywhere yet:

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 ### Fixed
 
@@ -22,7 +22,6 @@
 - **Settings that do not exist are named** instead of being ignored.
 - Sessions, history and the log can be read only by you, and a power cut
   during a write leaves the old file in place.
-
 - **Hyprland 0.57**: saving failed wherever a special or named workspace
   existed, and no tiling could be put back.
 - **Floating windows on a second monitor** came back off the screen when their
@@ -31,7 +30,6 @@
 - **A reboot right after login no longer loses the session.** The last save of
   a login replaced what the one before had left, with the few windows that
   were still open. What a restore put back is now also saved at once.
-
 - **opencode 2.x comes back on its session.** It keeps them in a new table, and
   calls itself `opencode.exe` when installed with npm or mise.
 - **codex no longer comes back in a thread it started for itself.**
@@ -68,8 +66,8 @@
 ### New
 
 - **Sway and niri.** Sessions are saved and restored under sway 1.12, with
-  splits, tabs, floating windows and the scratchpad, and under niri 26.04,
-  with columns, their widths and heights, floating and fullscreen windows and
+  splits, tabs, floating windows and the scratchpad, and under niri 26.04
+  and 26.12, with columns, their widths and heights, floating and fullscreen windows and
   the order of workspaces. Everything else works the same. niri opens a window
   in front of you before it can be moved to its place, and does not say which
   columns show tabs, so those come back stacked.

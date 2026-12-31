@@ -35,7 +35,7 @@ These do not change:
 
 ## Where it stands
 
-Everything here is on the development branch and not in a release yet.
+Everything here is in 0.3.0.
 "Headless" means against the real compositor, in a sandbox nobody sees
 (`tests/headless`): 37 cases for Hyprland, 7 for sway and 7 for niri.
 
@@ -51,7 +51,7 @@ Everything here is on the development branch and not in a release yet.
 | History | `--at`, `undo`, `diff`, a menu. A test holds a busy day under 1 MB | Headless |
 | Other machines | Encrypted export and import, `send` over ssh, a synced folder | Through a real ssh server, between two home directories on one machine |
 | Power cuts | What `save` said is saved is there | A virtual machine switched off right after it |
-| Packages | Arch, Debian, Fedora, Nix, manual pages, completions | Each was built with its tests and installed in a container of its distribution: Arch, Ubuntu 24.04, Fedora 45 and Nix. The scripts of the release, package and compositor workflows were run the same way. The workflows themselves have not run on GitHub, nor anything on ARM |
+| Packages | Arch, Debian, Fedora, Nix, manual pages, completions | Each was built with its tests and installed in a container of its distribution. GitHub runs the tests, on ARM too, and the headless suites for every pull request, and builds packages when they change. Nobody has used it on ARM yet |
 
 ## What is next
 
@@ -86,7 +86,6 @@ None of this can be settled by a test on one computer:
 | `missing = "remap"` by default | Without it, a missing monitor's workspaces land where the compositor puts them | Reports from docked laptops |
 | `groups = "regroup"` by default | Needs no focus changes any more, and groups are part of the layout | Only headless tests so far |
 | The name | It works on three compositors, and "hypr" names one | A maintainer's taste |
-| A release | There has been none since 0.2.0 | Rows in the matrix would help |
 | Where to publish | The packaging is there for COPR, a Debian archive and nixpkgs | Accounts. The AUR takes no new users at the moment |
 
 ### Needs other projects
