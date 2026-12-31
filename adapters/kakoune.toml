@@ -1,0 +1,25 @@
+# `kak -c work` fails once the session is gone, and `kak -s work` while it is
+# still there. `-C` joins the session or makes it, whichever terminal comes
+# back first. Files named on the command line stay. What was not saved to disk
+# is lost with the session, and a session without a name is left as it is.
+# Tested with kakoune 2026.05.21.
+[adapter]
+name = "kakoune"
+version = 1
+description = "Bring kakoune windows back into the session they shared"
+
+[tui]
+programs = ["kak"]
+
+[tui.resume.kak]
+id_command = ["xargs", "-0", "-a", "/proc/{pid}/cmdline", "sh", "-c", '''
+while [ $# -gt 0 ]; do
+  case $1 in
+    -[csC]) echo "$2"; exit ;;
+    -[eEfip] | -ui | -debug) shift ;;
+    --) exit ;;
+  esac
+  shift
+done''']
+args = ["-C", "{id}"]
+strip_flags = ["-c", "-s", "-C"]

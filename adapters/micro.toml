@@ -1,0 +1,10 @@
+# micro has no sessions: it is opened again on the files its command line
+# names. `savecursor` in micro's own settings brings the cursor back too.
+# Tested with micro 2.0.15.
+[adapter]
+name = "micro"
+version = 1
+description = "Reopen micro on the files it was started with"
+
+[tui]
+programs = ["micro"]

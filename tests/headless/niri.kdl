@@ -1,0 +1,4 @@
+// What the niri cases run with: nothing that moves by itself.
+animations { off; }
+hotkey-overlay { skip-at-startup; }
+layout { gaps 8; focus-ring { off; }; border { off; }; }

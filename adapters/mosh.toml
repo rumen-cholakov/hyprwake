@@ -1,0 +1,27 @@
+# mosh-client cannot be started again by itself: the key it needs was only
+# ever given to it by `mosh`. It is told what was typed after `mosh`, though,
+# so that is asked about and then run again. Its words are all that is left of
+# it, without their quotes. So a line that may have had some (`--ssh=…`, a
+# command to run) is not guessed at, and that terminal comes back as a shell.
+# Tested with mosh 1.4.0, against a server on the same machine.
+[adapter]
+name = "mosh"
+version = 1
+description = "Reconnect a terminal that was in a mosh session, after asking"
+
+[tui]
+programs = ["mosh-client"]
+confirm = ["mosh-client"]
+
+[tui.resume.mosh-client]
+program = "mosh"
+id_kind = "args"
+id_command = ["sh", "-c", '''
+sed -znE '2{
+  /^-# ((--(predict|family|port|bind-server)=[^ ]*|--local|--no-init|-[46an]|-p [0-9:]+) )*[^- ][^ ]* \|$/!q
+  s/^-# (.*) \|$/\1/
+  s/ /\x00/g
+  p
+}' "/proc/$1/cmdline"''', "sh", "{pid}"]
+keep_flags = []
+args = ["{id}"]

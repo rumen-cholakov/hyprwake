@@ -8,6 +8,51 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+/// Whether a process is `ancestor` or was started below it.
+pub fn descends(pid: i32, ancestor: i32) -> bool {
+    let mut at = pid;
+    // Deeper than any real tree, in case processes change under the walk.
+    for _ in 0..64 {
+        if at == ancestor {
+            return true;
+        }
+        match parent(at) {
+            Some(up) if up > 1 => at = up,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The fields of `/proc/<pid>/stat` from the state on.
+fn stat(pid: i32) -> Option<Vec<i64>> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name before it is in brackets, and can have brackets in it.
+    let (_, rest) = stat.rsplit_once(')')?;
+    // The state is a letter, and some counters are too large. Nobody asks.
+    let number = |f: &str| f.parse().unwrap_or_default();
+    Some(rest.split_whitespace().map(number).collect())
+}
+
+fn parent(pid: i32) -> Option<i32> {
+    stat(pid)?.get(1).map(|p| *p as i32)
+}
+
+/// When a process began, in clock ticks since the machine did. With its
+/// number it names it for good.
+pub fn started_at(pid: i32) -> Option<u64> {
+    stat(pid)?.get(19).map(|t| *t as u64)
+}
+
+/// Whether a process leads what its terminal is busy with: a command typed
+/// into a shell, or whatever the terminal was opened to run.
+fn leads_in_front(pid: i32) -> bool {
+    stat(pid).is_some_and(|s| {
+        let (group, terminal, in_front) = (s[2], s[4], s[5]);
+        terminal != 0 && group == in_front && group == i64::from(pid)
+    })
+}
+
 pub trait ProcessInfoProvider {
     /// Full argv of a process, or `None` when it is gone or unreadable.
     fn cmdline(&self, pid: i32) -> Option<Vec<String>>;
@@ -22,6 +67,41 @@ pub trait ProcessInfoProvider {
     /// The program file the process is running (`/proc/<pid>/exe`). Recorded
     /// for diagnosis; never used to decide anything.
     fn exe(&self, pid: i32) -> Option<PathBuf>;
+
+    /// A variable of the environment the process was started with.
+    fn env(&self, _pid: i32, _name: &str) -> Option<String> {
+        None
+    }
+    /// The Flatpak application the process belongs to.
+    fn flatpak_app(&self, _pid: i32) -> Option<String> {
+        None
+    }
+    /// Whether a program is there to be run.
+    fn can_run(&self, _program: &str) -> bool {
+        true
+    }
+    /// Every process of yours, the oldest first.
+    fn all(&self) -> Vec<i32> {
+        vec![]
+    }
+    /// The commands of all `.desktop` files.
+    fn desktop_commands(&self) -> Vec<Vec<String>> {
+        vec![]
+    }
+    /// What the terminals under `pid` are busy with: the program in front in
+    /// each, which is the shell itself when nothing runs.
+    fn in_front(&self, _pid: i32) -> Vec<i32> {
+        vec![]
+    }
+    /// What a process under `pid` has said to reopen it with; see
+    /// [`crate::declared`].
+    fn declared(&self, _pid: i32) -> Option<crate::declared::Declared> {
+        None
+    }
+    /// The command of the `.desktop` file for a window class.
+    fn desktop_command(&self, _class: &str) -> Option<Vec<String>> {
+        None
+    }
 
     /// The program a process is running, as `[tui] programs` names it: the
     /// kernel's name for it, or — for a script an interpreter runs, which the
@@ -115,9 +195,82 @@ pub fn script_name(argv: &[String]) -> Option<(String, usize)> {
     None
 }
 
+/// Where `.desktop` files are, yours first.
+fn application_dirs() -> Vec<PathBuf> {
+    let data = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+    dirs::data_dir()
+        .into_iter()
+        .chain(data.split(':').map(PathBuf::from))
+        .map(|d| d.join("applications"))
+        .collect()
+}
+
 pub struct RealProcessInfo;
 
 impl ProcessInfoProvider for RealProcessInfo {
+    fn env(&self, pid: i32, name: &str) -> Option<String> {
+        let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        raw.split(|b| *b == 0)
+            .filter_map(|v| std::str::from_utf8(v).ok()?.split_once('='))
+            .find(|(key, value)| *key == name && !value.is_empty())
+            .map(|(_, value)| value.to_string())
+    }
+
+    fn flatpak_app(&self, pid: i32) -> Option<String> {
+        let info = std::fs::read_to_string(format!("/proc/{pid}/root/.flatpak-info")).ok()?;
+        info.lines()
+            .skip_while(|l| l.trim() != "[Application]")
+            .find_map(|l| l.strip_prefix("name="))
+            .map(|name| name.trim().to_string())
+    }
+
+    fn can_run(&self, program: &str) -> bool {
+        which::which(program).is_ok()
+    }
+
+    fn declared(&self, pid: i32) -> Option<crate::declared::Declared> {
+        crate::declared::find(&crate::declared::dir(), pid)
+    }
+
+    fn in_front(&self, pid: i32) -> Vec<i32> {
+        let mut found = Vec::new();
+        let mut queue = self.children(pid);
+        while let Some(at) = queue.pop() {
+            if leads_in_front(at) {
+                found.push(at);
+            } else {
+                queue.extend(self.children(at));
+            }
+        }
+        found
+    }
+
+    fn all(&self) -> Vec<i32> {
+        use std::os::unix::fs::MetadataExt;
+        let me = std::fs::metadata("/proc/self").map(|m| m.uid()).ok();
+        let mut found: Vec<(u64, i32)> = std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.metadata().ok().map(|m| m.uid()) == me)
+            .filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .filter_map(|pid| Some((started_at(pid)?, pid)))
+            .collect();
+        found.sort_unstable();
+        found.into_iter().map(|(_, pid)| pid).collect()
+    }
+
+    fn desktop_commands(&self) -> Vec<Vec<String>> {
+        crate::packaging::desktop_commands(&application_dirs())
+    }
+
+    fn desktop_command(&self, class: &str) -> Option<Vec<String>> {
+        crate::packaging::desktop_command(class, &application_dirs())
+    }
+
     fn cmdline(&self, pid: i32) -> Option<Vec<String>> {
         let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
         let argv: Vec<String> = raw
@@ -255,6 +408,11 @@ pub mod mock {
         fn exe(&self, pid: i32) -> Option<PathBuf> {
             self.exes.get(&pid).cloned()
         }
+        fn all(&self) -> Vec<i32> {
+            let mut pids: Vec<i32> = self.comms.keys().copied().collect();
+            pids.sort_unstable();
+            pids
+        }
     }
 }
 
@@ -262,6 +420,15 @@ pub mod mock {
 mod tests {
     use super::mock::MockProcessInfo;
     use super::*;
+
+    #[test]
+    fn a_process_descends_from_its_parents_and_not_from_others() {
+        let me = std::process::id() as i32;
+        let up = parent(me).unwrap();
+        assert!(descends(me, me) && descends(me, up));
+        assert!(!descends(up, me));
+        assert!(!descends(me, -5) && !descends(0, 7));
+    }
 
     fn names(list: &[&str]) -> BTreeSet<String> {
         list.iter().map(|s| s.to_string()).collect()

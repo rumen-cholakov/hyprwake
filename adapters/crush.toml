@@ -1,0 +1,22 @@
+# Crush keeps a project's sessions in a database that the running program
+# holds open, which says which project it is even from a subdirectory. Two
+# terminals in one project both come back on the newest session.
+# Only where the data is and which server to use is kept of the command line.
+# Tested with crush 1.2.1, against a stand-in for the AI service.
+[adapter]
+name = "crush"
+version = 1
+description = "Reopen Crush on the newest session of its project"
+
+[tui]
+programs = ["crush"]
+
+[tui.resume.crush]
+id_command = ["sh", "-c", '''
+for fd in "/proc/$1/fd/"*; do
+  db=$(readlink "$fd")
+  case $db in */crush.db) exec sqlite3 -readonly "$db" "$2" ;; esac
+done''', "sh", "{pid}", "SELECT id FROM sessions WHERE parent_session_id IS NULL ORDER BY updated_at DESC LIMIT 1;"]
+args = ["--session", "{id}"]
+fallback = ["--continue"]
+keep_flags = ["-D", "--data-dir", "-H", "--host"]

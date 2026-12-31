@@ -61,7 +61,12 @@ fi
 # Restart the watcher on the new binary. Only meaningful inside a running
 # Hyprland session -- a commit made over SSH has no compositor to watch.
 if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
-    setsid hyprwake watch --replace >/dev/null 2>&1 &
+    # The service, where there is one: a second watcher would push it out.
+    if systemctl --user is-enabled --quiet hyprwake-watch.service 2>/dev/null; then
+        systemctl --user restart hyprwake-watch.service >>"$LOG" 2>&1 || true
+    else
+        setsid hyprwake watch --replace >/dev/null 2>&1 &
+    fi
     sleep 1
     if pgrep -x hyprwake >/dev/null 2>&1; then
         note "watcher restarted"

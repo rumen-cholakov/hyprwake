@@ -1,8 +1,7 @@
 //! `hyprwake doctor` — what would happen if you saved and restored right now.
 
-use crate::capture::relaunch_argv;
+use crate::compositor::Compositor;
 use crate::config::Config;
-use crate::hyprctl::HyprctlClient;
 use crate::process::ProcessInfoProvider;
 use crate::session::{list_sessions, load_session, Session, SessionError, SCHEMA_VERSION};
 use serde::Serialize;
@@ -34,105 +33,13 @@ pub struct Check {
 }
 
 impl Check {
-    fn new(name: &str, status: Status, detail: impl Into<String>) -> Self {
+    pub fn new(name: &str, status: Status, detail: impl Into<String>) -> Self {
         Self {
             name: name.to_string(),
             status,
             detail: detail.into(),
         }
     }
-}
-
-/// Hyprland's Lua dispatcher syntax, which every restore call uses, landed in
-/// 0.55.
-pub fn supports_lua_dispatchers(version: &str) -> bool {
-    let digits: Vec<u32> = version
-        .trim_start_matches('v')
-        .split(['.', '-'])
-        .take(2)
-        .filter_map(|p| p.parse().ok())
-        .collect();
-    match digits.as_slice() {
-        [major, minor, ..] => *major > 0 || *minor >= 55,
-        _ => false,
-    }
-}
-
-/// Whether `watch` has an event stream to listen to.
-///
-/// Only a connection proves it. A stale signature, a compositor that has
-/// gone away or the wrong `XDG_RUNTIME_DIR` all leave the environment looking
-/// fine, and this check used to say "reachable" on the strength of a variable
-/// being set.
-fn event_socket_check(path: Option<std::path::PathBuf>) -> Check {
-    let Some(path) = path else {
-        return Check::new(
-            "event socket",
-            Status::Warn,
-            "HYPRLAND_INSTANCE_SIGNATURE or XDG_RUNTIME_DIR unset; use `daemon` instead of `watch`",
-        );
-    };
-    match std::os::unix::net::UnixStream::connect(&path) {
-        Ok(_) => Check::new("event socket", Status::Ok, "reachable; `watch` can run"),
-        Err(e) => Check::new(
-            "event socket",
-            Status::Warn,
-            format!(
-                "{} refused a connection ({e}); `watch` cannot run here, `daemon` polls instead",
-                path.display()
-            ),
-        ),
-    }
-}
-
-/// Whether saved split trees will be rebuilt, and whether the compositor
-/// will keep them.
-///
-/// With `dwindle:preserve_split` off, Hyprland re-derives every split's
-/// orientation from the shape of its box, so a rebuilt tree holds only while
-/// the shapes do; capture already scores a tree that relies on anything else
-/// as unreachable. Worth a warning only when replay is turned on.
-fn layout_check(config: &Config, opts: &crate::layout::LayoutOptions) -> Check {
-    use crate::config::LayoutMode;
-    let mode = config.restore.layout;
-    let kind = opts.kind();
-    let detail = match (mode, &kind) {
-        (LayoutMode::Off, _) => {
-            return Check::new("layout", Status::Ok, "off: no trees recorded or rebuilt")
-        }
-        (LayoutMode::ReadingOrder, _) => {
-            return Check::new(
-                "layout",
-                Status::Ok,
-                "reading order; trees are recorded, set [restore] layout = \"best-effort\" to rebuild them",
-            )
-        }
-        (_, None) => {
-            return Check::new(
-                "layout",
-                Status::Warn,
-                format!(
-                    "general:layout is {}, which hyprwake cannot infer; workspaces restore in reading order",
-                    opts.layout
-                ),
-            )
-        }
-        (_, Some(kind)) => format!(
-            "{} rebuilding of {kind} trees",
-            if mode == LayoutMode::Strict { "strict" } else { "best-effort" }
-        ),
-    };
-    if opts.layout == "dwindle" && !opts.preserve_split {
-        return Check::new(
-            "layout",
-            Status::Warn,
-            format!(
-                "{detail}; dwindle:preserve_split is off, so Hyprland re-derives split \
-                 orientations from window shapes and a rebuilt tree can reflow when resized"
-            ),
-        );
-    }
-    Check::new("layout", Status::Ok, detail)
 }
 
 /// Whether each mapped Chromium profile will reopen its tabs.
@@ -193,32 +100,6 @@ fn browsers_check(providers: &crate::provider::ProviderSet) -> Option<Check> {
     })
 }
 
-/// Rebuilding groups relies on `group:auto_group`: a window opening while a
-/// group has focus joins it. Only worth a line when regrouping is on.
-fn groups_check(config: &Config, hyprctl: &dyn HyprctlClient) -> Option<Check> {
-    if config.restore.groups != crate::config::GroupMode::Regroup {
-        return None;
-    }
-    let auto_group = hyprctl
-        .get_option("group.auto_group")
-        .and_then(|v| {
-            v.get("bool")
-                .and_then(|b| b.as_bool())
-                .or_else(|| v.get("int").and_then(|i| i.as_i64()).map(|i| i != 0))
-        })
-        .unwrap_or(true);
-    Some(if auto_group {
-        Check::new("groups", Status::Ok, "window groups are rebuilt on restore")
-    } else {
-        Check::new(
-            "groups",
-            Status::Warn,
-            "group:auto_group is off, so no window can be launched into a group; groups \
-             will come back as separate windows",
-        )
-    })
-}
-
 /// What the snapshot on disk says it is, and what wrote it.
 ///
 /// An older snapshot is fine — it is migrated on load — so this reports
@@ -239,33 +120,62 @@ fn schema_check(session: &Session) -> Check {
     Check::new("schema", Status::Ok, detail)
 }
 
+/// Whether programs could restore their own windows here. Worth knowing, not
+/// worth a warning: hyprwake does not need it, and no release of Hyprland has
+/// it yet.
+fn protocol_check(globals: std::io::Result<Vec<String>>) -> Check {
+    let detail = match globals {
+        Ok(g) if g.iter().any(|i| i == crate::wayland::SESSION_MANAGER) => {
+            "offered: programs that support it can restore their own windows".to_string()
+        }
+        Ok(_) => "not offered by this compositor; hyprwake does without".to_string(),
+        Err(e) => format!("could not ask the compositor: {e}"),
+    };
+    Check::new("session protocol", Status::Ok, detail)
+}
+
+/// The one check that explains the others: every one of them is judged
+/// against defaults when the file cannot be read.
+fn config_check(path: &Path) -> Check {
+    let shown = path.display();
+    match crate::config::read_config(path) {
+        Err(e) => Check::new(
+            "config",
+            Status::Fail,
+            format!("{shown} {e}; defaults are used instead"),
+        ),
+        Ok((_, unknown)) if !unknown.is_empty() => Check::new(
+            "config",
+            Status::Warn,
+            format!("{shown}: not settings, ignored: {}", unknown.join(", ")),
+        ),
+        Ok(_) if path.exists() => Check::new("config", Status::Ok, shown.to_string()),
+        Ok(_) => Check::new("config", Status::Ok, "no file; defaults are in use"),
+    }
+}
+
 pub fn run(
-    hyprctl: &dyn HyprctlClient,
+    desktop: &dyn Compositor,
     process: &dyn ProcessInfoProvider,
     config: &Config,
     sessions_dir: &Path,
 ) -> Vec<Check> {
-    let mut checks = Vec::new();
+    let mut checks = vec![config_check(&crate::config::config_path())];
 
     // ── compositor ──
-    match hyprctl.get_hyprland_version() {
-        Ok(version) => {
-            if supports_lua_dispatchers(&version) {
-                checks.push(Check::new("hyprland", Status::Ok, version.to_string()));
-            } else {
-                checks.push(Check::new(
-                    "hyprland",
-                    Status::Fail,
-                    format!(
-                        "{version} is below 0.55; the Lua dispatchers restore needs are absent"
-                    ),
-                ));
-            }
-        }
-        Err(e) => checks.push(Check::new("hyprland", Status::Fail, format!("{e}"))),
-    }
+    checks.extend(desktop.checks(config));
+    checks.push(match desktop.events() {
+        // Only a connection proves it: a stale signature or the wrong
+        // XDG_RUNTIME_DIR leave the environment looking fine.
+        Ok(_) => Check::new("event socket", Status::Ok, "reachable; `watch` can run"),
+        Err(e) => Check::new(
+            "event socket",
+            Status::Warn,
+            format!("{e}; `watch` cannot run here, `daemon` polls instead"),
+        ),
+    });
 
-    checks.push(event_socket_check(crate::autosave::event_socket_path()));
+    checks.push(protocol_check(crate::wayland::globals()));
 
     // ── launching ──
     checks.push(if config.use_uwsm() {
@@ -325,13 +235,14 @@ pub fn run(
         ));
     }
 
-    // ── layout replay and groups ──
-    checks.push(layout_check(
-        config,
-        &crate::layout::LayoutOptions::read(hyprctl),
-    ));
-    if let Some(check) = groups_check(config, hyprctl) {
-        checks.push(check);
+    // ── adapters: one that is there and not used ──
+    let adapters = crate::adapters::find(&crate::adapters::dir(&crate::config::config_path()));
+    if !adapters.problems.is_empty() {
+        checks.push(Check::new(
+            "adapters",
+            Status::Warn,
+            format!("not used: {}", adapters.problems.join("; ")),
+        ));
     }
 
     // ── external providers: a helper that will not be run ──
@@ -360,10 +271,12 @@ pub fn run(
     }
 
     // ── live windows ──
-    match hyprctl.get_clients() {
+    let launches = crate::capture::Launches::new(config);
+    match desktop.windows() {
         Ok(clients) => {
             let mut skipped_ignored = 0;
             let mut unrecoverable = Vec::new();
+            let mut not_there = Vec::new();
             let mut savable = 0;
             for client in &clients {
                 if !client.is_restorable() {
@@ -373,10 +286,14 @@ pub fn run(
                     skipped_ignored += 1;
                     continue;
                 }
-                if relaunch_argv(client, process, config).is_some() {
-                    savable += 1;
-                } else {
-                    unrecoverable.push(client.class.clone());
+                match launches.argv(client, process) {
+                    Some(argv) => {
+                        savable += 1;
+                        if !process.can_run(&argv[0]) {
+                            not_there.push(format!("{} ({})", client.class, argv[0]));
+                        }
+                    }
+                    None => unrecoverable.push(client.class.clone()),
                 }
             }
             checks.push(Check::new(
@@ -384,6 +301,19 @@ pub fn run(
                 Status::Ok,
                 format!("{savable} would be saved, {skipped_ignored} filtered out"),
             ));
+            if !not_there.is_empty() {
+                not_there.sort();
+                not_there.dedup();
+                checks.push(Check::new(
+                    "launch",
+                    Status::Warn,
+                    format!(
+                        "started by a program that cannot be found again: {}; set \
+                         [apps.<class>] binary",
+                        not_there.join(", ")
+                    ),
+                ));
+            }
             if !unrecoverable.is_empty() {
                 unrecoverable.sort();
                 unrecoverable.dedup();
@@ -411,7 +341,7 @@ pub fn run(
                 format!(
                     "'{default}' holds {} windows, saved {} ago",
                     session.clients.len(),
-                    format_age(age)
+                    crate::text::age(age)
                 ),
             ));
             checks.push(schema_check(&session));
@@ -460,7 +390,15 @@ pub fn run(
         });
     }
 
-    let service_dir = crate::service::systemd_user_dir();
+    let service_dir = crate::systemd::user_dir();
+    if crate::service::is_installed(&service_dir) && !crate::service::is_current(&service_dir) {
+        checks.push(Check::new(
+            "watcher unit",
+            Status::Warn,
+            "from an earlier version, so nothing is saved as the session stops; \
+             `hyprwake install` updates it",
+        ));
+    }
     if crate::service::is_installed(&service_dir) {
         let active = crate::service::is_active();
         checks.push(Check::new(
@@ -483,7 +421,7 @@ pub fn run(
         ));
     }
 
-    let timer_dir = crate::autosave::systemd_user_dir();
+    let timer_dir = crate::systemd::user_dir();
     if crate::autosave::is_installed(&timer_dir) {
         let active = crate::autosave::is_active();
         checks.push(Check::new(
@@ -500,83 +438,14 @@ pub fn run(
     checks
 }
 
-fn format_age(age: chrono::Duration) -> String {
-    let secs = age.num_seconds().max(0);
-    match secs {
-        s if s < 90 => format!("{s}s"),
-        s if s < 5400 => format!("{}m", s / 60),
-        s if s < 172_800 => format!("{}h", s / 3600),
-        s => format!("{}d", s / 86_400),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hyprctl::mock::MockHyprctl;
-    use crate::hyprctl::HyprClient;
+    use crate::compositor::Window;
+    use crate::hyprland::mock::MockHyprland;
     use crate::process::mock::MockProcessInfo;
     use crate::workspace::WorkspaceRef;
     use tempfile::TempDir;
-
-    #[test]
-    fn version_gate_matches_the_lua_era() {
-        assert!(supports_lua_dispatchers("0.56.2"));
-        assert!(supports_lua_dispatchers("0.55.0"));
-        assert!(supports_lua_dispatchers("1.0.0"));
-        assert!(!supports_lua_dispatchers("0.54.1"));
-        assert!(!supports_lua_dispatchers("0.41.2"));
-        assert!(!supports_lua_dispatchers("unknown"));
-    }
-
-    #[test]
-    fn version_gate_tolerates_suffixes() {
-        assert!(supports_lua_dispatchers("v0.56.2"));
-        assert!(supports_lua_dispatchers("0.56-dirty"));
-    }
-
-    #[test]
-    fn the_event_socket_is_only_reachable_if_something_accepts() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join(".socket2.sock");
-
-        let absent = event_socket_check(Some(path.clone()));
-        assert_eq!(
-            absent.status,
-            Status::Warn,
-            "a set variable is not a socket"
-        );
-        assert!(absent.detail.contains("refused"), "{}", absent.detail);
-
-        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        let present = event_socket_check(Some(path));
-        assert_eq!(present.status, Status::Ok, "{}", present.detail);
-    }
-
-    #[test]
-    fn layout_replay_without_preserve_split_is_a_warning() {
-        use crate::config::LayoutMode;
-        use crate::layout::LayoutOptions;
-        let mut config: Config = toml::from_str("").unwrap();
-        let opts = LayoutOptions::default();
-        assert_eq!(layout_check(&config, &opts).status, Status::Ok);
-        config.restore.layout = LayoutMode::BestEffort;
-        let warn = layout_check(&config, &opts);
-        assert_eq!(warn.status, Status::Warn);
-        assert!(warn.detail.contains("preserve_split"), "{}", warn.detail);
-        let kept = LayoutOptions {
-            preserve_split: true,
-            ..opts.clone()
-        };
-        assert_eq!(layout_check(&config, &kept).status, Status::Ok);
-        let scrolling = LayoutOptions {
-            layout: "scrolling".into(),
-            ..opts
-        };
-        assert!(layout_check(&config, &scrolling)
-            .detail
-            .contains("cannot infer"));
-    }
 
     #[test]
     fn a_mapped_profile_that_opens_a_new_tab_page_is_named() {
@@ -620,30 +489,6 @@ mod tests {
             check(&toml::from_str("").unwrap()).is_none(),
             "silent when no profile is mapped"
         );
-    }
-
-    #[test]
-    fn regrouping_without_auto_group_is_a_warning() {
-        let mut config: Config = toml::from_str("").unwrap();
-        let mut hypr = crate::hyprctl::mock::MockHyprctl::default();
-        assert!(
-            groups_check(&config, &hypr).is_none(),
-            "silent unless regrouping"
-        );
-        config.restore.groups = crate::config::GroupMode::Regroup;
-        assert_eq!(groups_check(&config, &hypr).unwrap().status, Status::Ok);
-        hypr.options.insert(
-            "group.auto_group".into(),
-            serde_json::json!({"bool": false}),
-        );
-        assert_eq!(groups_check(&config, &hypr).unwrap().status, Status::Warn);
-    }
-
-    #[test]
-    fn no_signature_means_no_event_socket() {
-        let check = event_socket_check(None);
-        assert_eq!(check.status, Status::Warn);
-        assert!(check.detail.contains("daemon"));
     }
 
     #[test]
@@ -699,8 +544,8 @@ mod tests {
         );
     }
 
-    fn window(class: &str, pid: i32) -> HyprClient {
-        HyprClient {
+    fn window(class: &str, pid: i32) -> Window {
+        Window {
             address: format!("0x{pid}"),
             class: class.to_string(),
             initial_class: class.to_string(),
@@ -717,6 +562,8 @@ mod tests {
             pid,
             mapped: true,
             grouped: vec![],
+            visible: true,
+            tags: vec![],
         }
     }
 
@@ -734,7 +581,7 @@ mod tests {
         let mut proc = MockProcessInfo::default();
         proc.add(1, "foot", &["foot"], "/home/user");
         proc.add(2, "waybar", &["waybar"], "/");
-        let hypr = MockHyprctl::new(vec![vec![window("foot", 1), window("waybar", 2)]]);
+        let hypr = MockHyprland::new(vec![vec![window("foot", 1), window("waybar", 2)]]);
 
         let checks = run(&hypr, &proc, &config, dir.path());
         assert_eq!(
@@ -748,7 +595,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let config: Config = toml::from_str("").unwrap();
         let proc = MockProcessInfo::default(); // knows nothing about any pid
-        let hypr = MockHyprctl::new(vec![vec![window("obsidian", 9)]]);
+        let hypr = MockHyprland::new(vec![vec![window("obsidian", 9)]]);
 
         let checks = run(&hypr, &proc, &config, dir.path());
         let check = find(&checks, "unrecoverable");
@@ -761,7 +608,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let config: Config = toml::from_str("").unwrap();
         let checks = run(
-            &MockHyprctl::default(),
+            &MockHyprland::default(),
             &MockProcessInfo::default(),
             &config,
             dir.path(),
@@ -770,10 +617,15 @@ mod tests {
     }
 
     #[test]
-    fn ages_are_humanised() {
-        assert_eq!(format_age(chrono::Duration::seconds(30)), "30s");
-        assert_eq!(format_age(chrono::Duration::minutes(20)), "20m");
-        assert_eq!(format_age(chrono::Duration::hours(5)), "5h");
-        assert_eq!(format_age(chrono::Duration::days(3)), "3d");
+    fn a_config_that_cannot_be_used_is_a_failure_and_a_typo_a_warning() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(config_check(&path).status, Status::Ok);
+        std::fs::write(&path, "[general]\ndebounce = 3\n").unwrap();
+        let check = config_check(&path);
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.detail.contains("general.debounce"));
+        std::fs::write(&path, "[general\n").unwrap();
+        assert_eq!(config_check(&path).status, Status::Fail);
     }
 }

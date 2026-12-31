@@ -32,6 +32,124 @@ pub struct Config {
     pub monitors: MonitorConfig,
     #[serde(default)]
     pub restore: RestoreConfig,
+    #[serde(default)]
+    pub history: HistoryConfig,
+    #[serde(default)]
+    pub hooks: HookConfig,
+    #[serde(default)]
+    pub adapters: AdapterConfig,
+    /// Directories that are elsewhere on this machine, for sessions that come
+    /// from another: old prefix -> new prefix.
+    #[serde(default)]
+    pub paths: BTreeMap<String, String>,
+    #[serde(default)]
+    pub share: ShareConfig,
+    #[serde(default)]
+    pub contexts: ContextConfig,
+}
+
+/// Opening and closing groups of windows; see [`crate::context`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContextConfig {
+    /// Window classes that stay open when a context is closed or switched
+    /// away from: a music player, a chat.
+    #[serde(default)]
+    pub keep: Vec<String>,
+}
+
+/// Taking sessions to other machines; see [`crate::share`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShareConfig {
+    /// What this machine is called in a synced folder: its hostname, unless
+    /// two of them have the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// What `hyprwake send` pipes a session into, unencrypted. `{host}` is
+    /// the machine it was told to send to.
+    #[serde(default = "default_send")]
+    pub send: Vec<String>,
+}
+
+fn default_send() -> Vec<String> {
+    [
+        "ssh", "{host}", "hyprwake", "import", "-", "--yes", "--force",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+impl Default for ShareConfig {
+    fn default() -> Self {
+        ShareConfig {
+            host: None,
+            send: default_send(),
+        }
+    }
+}
+
+/// Which adapters are on; see [`crate::adapters`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AdapterConfig {
+    /// Ones to use, by name: those that come with hyprwake and those added
+    /// with `hyprwake adapters add` are off until they are here.
+    #[serde(default)]
+    pub enable: Vec<String>,
+    /// Ones not to use, although their file is there.
+    #[serde(default)]
+    pub disable: Vec<String>,
+}
+
+/// Shell commands run around saves and restores; see [`crate::hooks`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HookConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_save: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_save: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_restore: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_restore: Option<String>,
+    /// How long one may take before it is stopped and counts as failed.
+    #[serde(default = "default_hook_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_hook_timeout() -> u64 {
+    10
+}
+
+impl Default for HookConfig {
+    fn default() -> Self {
+        HookConfig {
+            pre_save: None,
+            post_save: None,
+            pre_restore: None,
+            post_restore: None,
+            timeout_secs: default_hook_timeout(),
+        }
+    }
+}
+
+/// How much of the past `restore --at` and `undo` can reach.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistoryConfig {
+    /// Days of changes kept. 0 records none.
+    #[serde(default = "default_history_days")]
+    pub days: u32,
+}
+
+fn default_history_days() -> u32 {
+    14
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        HistoryConfig {
+            days: default_history_days(),
+        }
+    }
 }
 
 /// How a restore rebuilds each workspace's tiling.
@@ -45,6 +163,17 @@ pub struct RestoreConfig {
     pub layout_min_confidence: f32,
     #[serde(default)]
     pub groups: GroupMode,
+    /// Whether the watcher puts the windows of a program that restarted
+    /// itself, as browsers do to update, back on their workspaces.
+    #[serde(default = "default_true")]
+    pub follow_restarts: bool,
+    /// Restore by itself when the compositor is back after a crash, and not
+    /// only say how to.
+    #[serde(default)]
+    pub after_crash: bool,
+    /// One desktop notification saying how an unattended restore went.
+    #[serde(default = "default_true")]
+    pub notify: bool,
 }
 
 /// What a restore does with windows that were tabbed together in a group.
@@ -66,12 +195,19 @@ impl Default for RestoreConfig {
             layout: LayoutMode::default(),
             layout_min_confidence: default_layout_min_confidence(),
             groups: GroupMode::default(),
+            follow_restarts: true,
+            after_crash: false,
+            notify: true,
         }
     }
 }
 
 fn default_recheck_secs() -> u64 {
     300
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_layout_min_confidence() -> f32 {
@@ -87,10 +223,10 @@ pub enum LayoutMode {
     /// Tiled windows launched in their saved reading order, each waiting
     /// for the one before it on its workspace — the 0.1.x restore, with the
     /// later tiled-order fix.
-    #[default]
     ReadingOrder,
     /// Replay the saved split tree wherever capture was confident enough,
     /// and reading order elsewhere.
+    #[default]
     BestEffort,
     /// Replay every saved tree, however low its confidence. For debugging
     /// inference.
@@ -108,6 +244,22 @@ pub struct MonitorConfig {
     /// attached. Applies whatever `missing` says.
     #[serde(default)]
     pub remap: BTreeMap<String, String>,
+    /// Whether the watcher puts workspaces back when a monitor is attached
+    /// or detached, as they were when these monitors were last seen together.
+    #[serde(default)]
+    pub hotplug: bool,
+    /// Sessions to arrange the desktop by for given monitors, instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<MonitorProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorProfile {
+    /// Every monitor of the set, by connector or a part of its description
+    /// (make, model, serial).
+    pub monitors: Vec<String>,
+    /// The session whose layout applies to what is open.
+    pub session: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +337,10 @@ pub struct LaunchConfig {
     /// auto-detects by looking for the binary.
     #[serde(default)]
     pub use_uwsm: Option<bool>,
+    /// Programs to save and start again even when they have no window, by
+    /// name; see [`crate::background`].
+    #[serde(default)]
+    pub background: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +378,10 @@ pub struct TuiConfig {
     pub programs: Vec<String>,
     #[serde(default = "default_shells")]
     pub shells: Vec<String>,
+    /// Programs asked about before they are run again; see
+    /// [`crate::confirm`].
+    #[serde(default)]
+    pub confirm: Vec<String>,
     /// Programs that can reopen the session they were in, keyed by program
     /// name.
     #[serde(default = "default_resume_rules")]
@@ -234,7 +394,7 @@ pub struct TuiConfig {
 /// running program holds open, which is exact. `id_command` runs a helper
 /// that prints the id for a working directory, for programs that keep their
 /// sessions in a database instead.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResumeConfig {
     /// Path pattern matched against the program's open files. One segment
     /// carries `{id}`; `*` matches within a segment.
@@ -246,6 +406,15 @@ pub struct ResumeConfig {
     /// are substituted. It runs as you, at save time, with a short timeout.
     #[serde(default)]
     pub id_command: Vec<String>,
+    /// What an id may look like; anything else counts as no id.
+    #[serde(default)]
+    pub id_kind: IdKind,
+    /// Start this program instead of the one that was running, for a client
+    /// only its wrapper can start: `mosh-client` has no way in without the
+    /// key `mosh` gave it. With neither an id nor a `fallback` there is then
+    /// nothing worth starting, and the terminal comes back with its shell.
+    #[serde(default)]
+    pub program: Option<String>,
     /// Arguments appended when an id is recovered; `{id}` is substituted.
     pub args: Vec<String>,
     /// Arguments used when no id could be recovered.
@@ -253,7 +422,7 @@ pub struct ResumeConfig {
     pub fallback: Vec<String>,
     /// Flags to drop from the captured argv first, so a session started with
     /// its own resume flag is not asked to resume twice. A non-flag token
-    /// following one of these is dropped with it.
+    /// following one of these is dropped with it, and so is `--flag=value`.
     #[serde(default)]
     pub strip_flags: Vec<String>,
     /// Replace the program's arguments rather than add to them: keep the
@@ -263,6 +432,25 @@ pub struct ResumeConfig {
     /// -A -s work`, with `keep_flags = ["-S", "-L", "-f"]`.
     #[serde(default)]
     pub keep_flags: Option<Vec<String>>,
+}
+
+/// What an id is made of, and so what is refused as one.
+///
+/// It only ever becomes arguments, never part of a script, so what matters
+/// is that nobody else's text can pass for an option or for another line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IdKind {
+    /// One plain word: letters, digits, `-`, `_`, `.` and `:`.
+    #[default]
+    Token,
+    /// One line of anything: a path, a name with spaces. Not starting with
+    /// a `-`.
+    Text,
+    /// Several arguments, each ended by a NUL as in `/proc/<pid>/cmdline`:
+    /// part of the command line the program was started with. All of them
+    /// take the place of an `{id}` that stands alone in `args`.
+    Args,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -334,7 +522,7 @@ fn default_sweep_timeout() -> u64 {
     20
 }
 fn default_sweep_poll() -> u64 {
-    1000
+    100
 }
 fn default_tiled_map_timeout() -> u64 {
     10_000
@@ -474,11 +662,16 @@ fn default_tui_programs() -> Vec<String> {
         "claude",
         "codex",
         "opencode",
+        "opencode.exe",
     ]
     .into_iter()
     .map(String::from)
     .collect()
 }
+
+/// Shell for asking the SQLite database `$db` each query among the arguments
+/// until one of them fits its schema, whether or not that one finds a row.
+const FIRST_THAT_WORKS: &str = "for q; do sqlite3 \"$db\" \"$q\" 2>/dev/null && exit; done";
 
 /// Claude Code keeps a per-session directory open under /tmp whose name is
 /// the session id, so the exact conversation can be reopened. `--continue`
@@ -490,7 +683,6 @@ fn default_resume_rules() -> HashMap<String, ResumeConfig> {
         "claude".to_string(),
         ResumeConfig {
             fd_glob: Some("/tmp/claude-*/*/{id}/*".to_string()),
-            id_command: vec![],
             args: vec!["--resume".to_string(), "{id}".to_string()],
             fallback: vec!["--continue".to_string()],
             strip_flags: vec![
@@ -498,46 +690,60 @@ fn default_resume_rules() -> HashMap<String, ResumeConfig> {
                 "--continue".to_string(),
                 "-c".to_string(),
             ],
-            keep_flags: None,
+            ..Default::default()
         },
     );
     // codex keeps no per-session file open; its state database records the
     // working directory of every thread, so the session for this directory
     // can be looked up. The database name carries a migration number, hence
-    // the glob for the newest one — which is the only reason this needs a
-    // shell at all.
+    // the glob for the newest one, which is one reason this needs a shell.
     //
-    // The home directory and the query arrive as positional parameters ($1,
-    // $2) rather than spliced into the script, so no directory name is ever
+    // The other is that a thread codex started for itself must not be the one
+    // that comes back: a subagent's, or one attached to another thread. Both
+    // share the directory and are often newer. What tells them apart was
+    // added over time, and a query that names a table or column the database
+    // lacks fails, so older ones follow it. Validated against databases of
+    // 0.153.2 (which knows no attached threads) and 0.180.0.
+    //
+    // The home directory and the queries arrive as positional parameters
+    // rather than spliced into the script, so no directory name is ever
     // parsed as shell. 0.1.3 spliced `{cwd_sql}` into the script text, and a
     // directory named `$(…)` was executed on every save.
+    let codex = |only: &str| {
+        format!(
+            "SELECT id FROM threads WHERE cwd = '{{cwd_sql}}' AND archived = 0{only} \
+             ORDER BY updated_at DESC LIMIT 1;"
+        )
+    };
+    let spawned = " AND id NOT IN (SELECT child_thread_id FROM thread_spawn_edges)";
     rules.insert(
         "codex".to_string(),
         ResumeConfig {
-            fd_glob: None,
             id_command: vec![
                 "sh".to_string(),
                 "-c".to_string(),
-                "db=$(ls -t \"$1\"/.codex/state_*.sqlite 2>/dev/null | head -1); \
-                 [ -n \"$db\" ] || exit 0; \
-                 exec sqlite3 \"file:$db?mode=ro\" \"$2\" 2>/dev/null"
-                    .to_string(),
+                format!(
+                    "db=$(ls -t \"$1\"/.codex/state_*.sqlite 2>/dev/null | head -1); \
+                     [ -n \"$db\" ] || exit 0; db=\"file:$db?mode=ro\"; shift; {FIRST_THAT_WORKS}"
+                ),
                 "sh".to_string(),
                 "{home}".to_string(),
-                "SELECT id FROM threads WHERE cwd = '{cwd_sql}' AND archived = 0 \
-                 ORDER BY updated_at DESC LIMIT 1;"
-                    .to_string(),
+                codex(&format!(" AND attached_thread_parent_id IS NULL{spawned}")),
+                codex(spawned),
+                codex(""),
             ],
             args: vec!["resume".to_string(), "{id}".to_string()],
             fallback: vec!["resume".to_string(), "--last".to_string()],
             strip_flags: vec!["resume".to_string(), "--last".to_string()],
-            keep_flags: None,
+            ..Default::default()
         },
     );
     // opencode keeps its sessions in SQLite, one row per conversation, keyed
-    // by the directory it was started in. No shell: sqlite3 is run directly
-    // and the query is an ordinary argument. Validated against 1.18.32:
+    // by the directory it was started in. Validated against 1.18.32 and
+    // 2.7.0, and a database the second took over from the first:
     //
+    // - 2.x keeps them in `session_v2`. It leaves the old `session` table
+    //   behind, out of date, so that one counts only where it is alone.
     // - `directory` is the physical working directory (what /proc/<pid>/cwd
     //   reports), not the git worktree root — even when entered through a
     //   symlink.
@@ -550,33 +756,48 @@ fn default_resume_rules() -> HashMap<String, ResumeConfig> {
     //   project-wide rather than per-directory: it can pick a sibling
     //   directory's conversation. Acceptable as the fallback, which is only
     //   reached when the exact lookup fails.
-    // - `--prompt` is stripped: replaying it would resend the prompt on
-    //   every restore.
+    // - `--prompt` (`-p` in 2.x) is stripped: replaying it would resend the
+    //   prompt on every restore.
+    let opencode = |table: &str| {
+        format!(
+            "SELECT id FROM {table} WHERE directory = '{{cwd_sql}}' \
+             AND parent_id IS NULL AND time_archived IS NULL \
+             ORDER BY time_updated DESC LIMIT 1;"
+        )
+    };
+    let opencode = ResumeConfig {
+        id_command: vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("db=$1; shift; {FIRST_THAT_WORKS}"),
+            "sh".to_string(),
+            "file:{home}/.local/share/opencode/opencode.db?mode=ro".to_string(),
+            opencode("session_v2"),
+            opencode("session"),
+        ],
+        args: vec!["--session".to_string(), "{id}".to_string()],
+        fallback: vec!["--continue".to_string()],
+        strip_flags: vec![
+            "--session".to_string(),
+            "-s".to_string(),
+            "--continue".to_string(),
+            "-c".to_string(),
+            "--fork".to_string(),
+            "--prompt".to_string(),
+            "-p".to_string(),
+        ],
+        ..Default::default()
+    };
+    // What npm, and so mise, installs since 2.x calls itself opencode.exe,
+    // from a path that changes with every version.
     rules.insert(
-        "opencode".to_string(),
+        "opencode.exe".to_string(),
         ResumeConfig {
-            fd_glob: None,
-            id_command: vec![
-                "sqlite3".to_string(),
-                "file:{home}/.local/share/opencode/opencode.db?mode=ro".to_string(),
-                "SELECT id FROM session WHERE directory = '{cwd_sql}' \
-                 AND parent_id IS NULL AND time_archived IS NULL \
-                 ORDER BY time_updated DESC LIMIT 1;"
-                    .to_string(),
-            ],
-            args: vec!["--session".to_string(), "{id}".to_string()],
-            fallback: vec!["--continue".to_string()],
-            strip_flags: vec![
-                "--session".to_string(),
-                "-s".to_string(),
-                "--continue".to_string(),
-                "-c".to_string(),
-                "--fork".to_string(),
-                "--prompt".to_string(),
-            ],
-            keep_flags: None,
+            program: Some("opencode".to_string()),
+            ..opencode.clone()
         },
     );
+    rules.insert("opencode".to_string(), opencode);
     rules
 }
 
@@ -603,6 +824,12 @@ impl Default for Config {
             providers: BTreeMap::new(),
             monitors: MonitorConfig::default(),
             restore: RestoreConfig::default(),
+            history: HistoryConfig::default(),
+            hooks: HookConfig::default(),
+            adapters: AdapterConfig::default(),
+            paths: BTreeMap::new(),
+            share: ShareConfig::default(),
+            contexts: ContextConfig::default(),
         }
     }
 }
@@ -638,6 +865,7 @@ impl Default for TuiConfig {
     fn default() -> Self {
         Self {
             programs: default_tui_programs(),
+            confirm: vec![],
             shells: default_shells(),
             resume: default_resume_rules(),
         }
@@ -714,26 +942,72 @@ pub fn sessions_dir() -> PathBuf {
 /// without explanation.
 pub fn load_config() -> Config {
     let path = config_path();
-    if !path.exists() {
-        return Config::default();
-    }
-    match std::fs::read_to_string(&path) {
-        Ok(content) => match toml::from_str(&content) {
-            Ok(config) => config,
-            Err(e) => {
+    match read_config(&path) {
+        Ok((config, unknown)) => {
+            for key in unknown {
                 eprintln!(
-                    "hyprwake: {} is invalid, using defaults: {e}",
+                    "hyprwake: {}: '{key}' is not a setting; ignored",
                     path.display()
                 );
-                crate::logging::log(format!("config invalid, using defaults: {e}"));
-                Config::default()
             }
-        },
+            config
+        }
         Err(e) => {
-            eprintln!("hyprwake: cannot read {}: {e}", path.display());
+            eprintln!("hyprwake: {}: {e}; using defaults", path.display());
+            crate::logging::log(format!("config unusable, using defaults: {e}"));
             Config::default()
         }
     }
+}
+
+/// The config at `path`, and the settings in it that mean nothing. No file
+/// is the default config.
+pub fn read_config(path: &std::path::Path) -> Result<(Config, Vec<String>), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("cannot be read: {e}")),
+    };
+    let invalid = |e| format!("is invalid: {e}");
+    let mut config: Config = toml::from_str(&text).map_err(invalid)?;
+    let unknown = unknown_keys(&text, &config);
+    let adapters = crate::adapters::find(&crate::adapters::dir(path));
+    for problem in &adapters.problems {
+        crate::logging::log(format!("adapters: {problem}"));
+    }
+    adapters.apply(&mut config, &toml::from_str(&text).map_err(invalid)?);
+    Ok((config, unknown))
+}
+
+/// Settings that were given but not taken: what was read, written out again,
+/// does not have them. Nearly always a typo, which would otherwise silently
+/// mean the default.
+fn unknown_keys(text: &str, config: &Config) -> Vec<String> {
+    let (Ok(given), Ok(taken)) = (
+        toml::from_str::<toml::Value>(text),
+        toml::Value::try_from(config),
+    ) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    fn walk(given: &toml::Value, taken: &toml::Value, path: &str, out: &mut Vec<String>) {
+        let (Some(given), Some(taken)) = (given.as_table(), taken.as_table()) else {
+            return;
+        };
+        for (key, value) in given {
+            let path = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            match taken.get(key) {
+                Some(t) => walk(value, t, &path, out),
+                None => out.push(path),
+            }
+        }
+    }
+    walk(&given, &taken, "", &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -930,8 +1204,11 @@ args = ["--session", "{id}"]
                     &cwd,
                     &home.path().to_string_lossy(),
                 ) {
-                    let _ =
-                        crate::resume::run_id_command(&command, std::time::Duration::from_secs(5));
+                    let _ = crate::resume::run_id_command(
+                        &command,
+                        rule.id_kind,
+                        std::time::Duration::from_secs(5),
+                    );
                 }
                 if marker.exists() {
                     ran.push(format!("{name}: {template}"));
@@ -979,8 +1256,12 @@ args = ["--session", "{id}"]
             let command =
                 crate::resume::render_command(&rule.id_command, &cwd, &home.to_string_lossy())
                     .unwrap_or_else(|| panic!("{name}: refused {cwd:?}"));
-            let got = crate::resume::run_id_command(&command, std::time::Duration::from_secs(5));
-            assert_eq!(got.as_deref(), Some(*id), "{name}: {cwd:?}");
+            let got = crate::resume::run_id_command(
+                &command,
+                rule.id_kind,
+                std::time::Duration::from_secs(5),
+            );
+            assert_eq!(got, Some(vec![id.to_string()]), "{name}: {cwd:?}");
         }
         assert!(!marker.exists(), "{name}: a directory name was executed");
     }
@@ -1059,6 +1340,63 @@ args = ["--session", "{id}"]
     }
 
     #[test]
+    fn a_thread_codex_started_for_itself_is_not_the_one_that_comes_back() {
+        if which::which("sqlite3").is_err() {
+            eprintln!("skipped: sqlite3 not installed");
+            return;
+        }
+        // The tables as 0.153.2 has them, and with what 0.169 added.
+        for (more, attached) in [
+            ("", ""),
+            (
+                ", attached_thread_parent_id TEXT",
+                "INSERT INTO threads VALUES ('attached', '/w', 0, 9, 'own');",
+            ),
+        ] {
+            let home = tempfile::TempDir::new().unwrap();
+            std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+            let sql = format!(
+                "CREATE TABLE threads (id TEXT, cwd TEXT, archived INTEGER, updated_at INTEGER{more});
+                 CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
+                 INSERT INTO threads (id, cwd, archived, updated_at)
+                     VALUES ('own', '/w', 0, 1), ('spawned', '/w', 0, 8);
+                 INSERT INTO thread_spawn_edges VALUES ('own', 'spawned'); {attached}"
+            );
+            assert!(sqlite(&home.path().join(".codex/state_5.sqlite"), &sql));
+            check_rule_against("codex", home.path(), &[("/w", "own")]);
+        }
+    }
+
+    #[test]
+    fn the_sessions_opencode_2_left_behind_do_not_count() {
+        if which::which("sqlite3").is_err() {
+            eprintln!("skipped: sqlite3 not installed");
+            return;
+        }
+        let home = tempfile::TempDir::new().unwrap();
+        let dir = home.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&dir).unwrap();
+        let columns = "(id TEXT, directory TEXT, parent_id TEXT, time_archived INTEGER, \
+                       time_updated INTEGER)";
+        let sql = format!(
+            "CREATE TABLE session {columns}; CREATE TABLE session_v2 {columns};
+             INSERT INTO session VALUES ('stale', '/w', NULL, NULL, 9), ('gone', '/x', NULL, NULL, 9);
+             INSERT INTO session_v2 VALUES ('current', '/w', NULL, NULL, 1);"
+        );
+        assert!(sqlite(&dir.join("opencode.db"), &sql));
+        // Under either name of the program.
+        check_rule_against("opencode", home.path(), &[("/w", "current")]);
+        check_rule_against("opencode.exe", home.path(), &[("/w", "current")]);
+        let rule = &Config::default().tui.resume["opencode.exe"];
+        assert_eq!(rule.program.as_deref(), Some("opencode"));
+        let command =
+            crate::resume::render_command(&rule.id_command, "/x", &home.path().to_string_lossy());
+        let timeout = std::time::Duration::from_secs(5);
+        let id = crate::resume::run_id_command(&command.unwrap(), rule.id_kind, timeout);
+        assert_eq!(id, None, "one 2.x no longer knows");
+    }
+
+    #[test]
     fn a_missing_database_falls_back_rather_than_failing() {
         let home = tempfile::TempDir::new().unwrap();
         let c: Config = toml::from_str("").unwrap();
@@ -1071,7 +1409,11 @@ args = ["--session", "{id}"]
             )
             .unwrap();
             assert_eq!(
-                crate::resume::run_id_command(&command, std::time::Duration::from_secs(5)),
+                crate::resume::run_id_command(
+                    &command,
+                    rule.id_kind,
+                    std::time::Duration::from_secs(5)
+                ),
                 None,
                 "{name}"
             );
@@ -1101,5 +1443,26 @@ profile_workspaces = { "Default" = "2", "Profile 1" = "6" }
         let b = c.browsers.get("google-chrome").unwrap();
         assert_eq!(b.profile_workspaces.get("Profile 1").unwrap(), "6");
         assert_eq!(b.default_workspace.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn a_misspelt_setting_is_named_and_a_known_one_is_not() {
+        let unknown = |text: &str| unknown_keys(text, &toml::from_str(text).unwrap());
+        assert_eq!(
+            unknown("[general]\ndebounce = 5\ndebounce_ms = 5\n[restroe]\nlayout = 1\n"),
+            ["general.debounce", "restroe"]
+        );
+        let everything = "[general]\nrecheck_secs = 0\n[launch]\nuse_uwsm = false\n\
+             [restore]\nlayout = \"best-effort\"\ngroups = \"regroup\"\nnotify = false\n\
+             [monitors]\nmissing = \"remap\"\n[monitors.remap]\n\"DP-1\" = \"DP-2\"\n\
+             [filters]\nignore_classes = [\"x\"]\n[history]\ndays = 3\n\
+             [hooks]\npre_save = \"true\"\n\
+             [apps.code]\nbinary = \"code\"\n\
+             [providers.wezterm]\nkind = \"terminal\"\nclasses = [\"w\"]\n\
+             binary = \"wezterm\"\ncwd_flag = \"--cwd\"\n\
+             [providers.chrome]\nkind = \"chromium\"\nclasses = [\"c\"]\nbinary = \"c\"\n\
+             local_state = \"c\"\nprofile_workspaces = { Default = \"2\" }\n\
+             [tui.resume.claude]\nfd_glob = \"x\"\nargs = [\"--resume\", \"{id}\"]\n";
+        assert_eq!(unknown(everything), Vec::<String>::new());
     }
 }

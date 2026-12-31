@@ -1,0 +1,19 @@
+# auto-session loads the session of a directory when nvim is started on that
+# directory and nothing else. Only done where it has saved one: elsewhere nvim
+# keeps the files its command line names. `nvim-this-session` is more exact
+# where a session was loaded, this also covers one that was only just saved.
+# Tested with nvim 0.12.6 and auto-session of December 2026.
+[adapter]
+name = "nvim-auto-session"
+version = 1
+description = "Reopen nvim on the session auto-session saved for its directory"
+
+[tui.resume.nvim]
+id_command = ["sh", "-c", '''
+name=$(printf %s "$1" | sed 's/%/%25/g; s|/|%2F|g; s/\\/%5C/g; s/:/%3A/g; s/\*/%2A/g; s/?/%3F/g
+  s/"/%22/g; s/'"'"'/%27/g; s/</%3C/g; s/>/%3E/g; s/+/%2B/g; s/ /%20/g; s/|/%7C/g; s/\./%2E/g')
+for file in "${XDG_DATA_HOME:-$HOME/.local/share}/nvim/sessions/$name"*.vim; do
+  [ -f "$file" ] && echo saved && exit
+done''', "sh", "{cwd}"]
+keep_flags = ["-u"]
+args = ["."]

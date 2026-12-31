@@ -1,0 +1,28 @@
+# `-A` joins the session or makes it, where `-a` fails once it is gone and
+# `-c` while it is still there. A session that has to be made again runs its
+# command again, so the terminal asks first. `abduco -a name` does not say
+# what the command was: that one comes back as your shell.
+# Tested with abduco 0.6.
+[adapter]
+name = "abduco"
+version = 1
+description = "Reattach each terminal to its abduco session, creating it if it is gone, after asking"
+
+[tui]
+programs = ["abduco"]
+confirm = ["abduco"]
+
+[tui.resume.abduco]
+id_kind = "args"
+id_command = ["xargs", "-0", "-a", "/proc/{pid}/cmdline", "sh", "-c", '''
+while getopts aAcne:flpqrv o; do
+  case $o in [aAc]) mode=$o ;; esac
+done
+shift $((OPTIND - 1))
+[ $# -gt 0 ] || exit
+case $mode in
+  a) printf '%s\0' "$1" "${SHELL:-/bin/sh}" ;;
+  [Ac]) printf '%s\0' "$@" ;;
+esac''']
+keep_flags = []
+args = ["-A", "{id}"]

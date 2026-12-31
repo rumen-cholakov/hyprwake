@@ -1,0 +1,25 @@
+# As the abduco adapter, for dtach, which names a session by its socket: `-A`
+# joins it or makes it, and a session that has to be made again runs its
+# command again, so the terminal asks first. `dtach -a socket` does not say
+# what the command was: that one comes back as your shell.
+# Tested with dtach 0.9.
+[adapter]
+name = "dtach"
+version = 1
+description = "Reattach each terminal to its dtach session, creating it if it is gone, after asking"
+
+[tui]
+programs = ["dtach"]
+confirm = ["dtach"]
+
+[tui.resume.dtach]
+id_kind = "args"
+id_command = ["xargs", "-0", "-a", "/proc/{pid}/cmdline", "sh", "-c", '''
+mode=$1; shift
+[ $# -gt 0 ] || exit
+case $mode in
+  -a) printf '%s\0' "$@" "${SHELL:-/bin/sh}" ;;
+  -[Ac]) printf '%s\0' "$@" ;;
+esac''']
+keep_flags = []
+args = ["-A", "{id}"]

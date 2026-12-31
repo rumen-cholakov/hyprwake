@@ -1,0 +1,27 @@
+# Gemini CLI notes the directory of each project beside its sessions, and
+# resumes one by its full id, whatever its help says about an index. A
+# subagent's session is passed over, and so is one without an answer in it,
+# which it would refuse. Two terminals in one directory both come back on the
+# newest. Sessions are deleted after 30 days unless set otherwise.
+# Of the command line only the model is kept, so no prompt is sent again.
+# Tested with gemini-cli 0.71.1, against a stand-in for the AI service.
+[adapter]
+name = "gemini"
+version = 1
+description = "Reopen Gemini CLI on the newest session of its directory"
+
+[tui]
+programs = ["gemini"]
+
+[tui.resume.gemini]
+id_command = ["sh", "-c", '''
+for root in "$2/.gemini/tmp/"*/.project_root; do
+  [ "$(cat "$root")" = "$1" ] || continue
+  ls -t "${root%/*}/chats/"session-*.jsonl | while read -r file; do
+    grep -q '"type":"gemini"' "$file" || continue
+    head -n 1 "$file" | sed -n '/"kind":"main"/s/.*"sessionId":"\([^"]*\)".*/\1/p' | grep . && break
+  done
+  exit
+done''', "sh", "{cwd}", "{home}"]
+args = ["--resume", "{id}"]
+keep_flags = ["-m", "--model"]

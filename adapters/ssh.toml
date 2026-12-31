@@ -1,0 +1,10 @@
+# Reconnecting reaches out to another machine, so it asks first.
+# Tested with OpenSSH and a server on the same machine.
+[adapter]
+name = "ssh"
+version = 1
+description = "Reconnect a terminal that was in an ssh session, after asking"
+
+[tui]
+programs = ["ssh"]
+confirm = ["ssh"]

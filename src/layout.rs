@@ -14,23 +14,13 @@
 //! Restore replays a tree only above a threshold, per workspace, and falls
 //! back to launching in reading order otherwise.
 //!
-//! Replay, measured against Hyprland 0.56.2 in a nested compositor:
-//!
-//! - `layoutmsg preselect r|d` decides which side of the focused window the
-//!   next one opens on. It forces the split's orientation only while
-//!   `dwindle:preserve_split` is on; with it off, Hyprland re-derives every
-//!   orientation from the shape of the box on each recalculation. A tree
-//!   captured under that setting is shaped that way already, and one that
-//!   is not is scored as unreachable.
-//! - `layoutmsg splitratio X exact` sets the split that is the focused
-//!   window's parent, the first child taking `X / 2`. Set right after a
-//!   split is made, while both its children are single windows, every split
-//!   in the tree can be reached.
-//! - Without a preselection, a new window's side follows the cursor, so every
-//!   split is preselected.
+//! What the tree becomes when it is rebuilt is an
+//! [`Arrangement`](crate::compositor::Arrangement), which every layout has
+//! one kind of; how the compositor is brought to it is the backend's affair.
 
-use crate::hyprctl::HyprctlClient;
-use crate::session::{Axis, LayoutNode};
+use crate::compositor::{Arrangement, Column, Direction, Output, Split, Window};
+use crate::session::{Axis, LayoutColumn, LayoutNode, Workspace};
+use crate::workspace::WorkspaceRef;
 
 /// A window's rectangle, in layout pixels: `at` and `size` as hyprctl reports
 /// them, which exclude the border.
@@ -136,8 +126,19 @@ pub struct LayoutOptions {
     /// width exceeds its height times this.
     pub split_width_multiplier: f32,
     pub master_orientation: String,
-    pub master_new_status: String,
-    pub master_new_on_top: bool,
+    /// Which way a scrolling workspace runs.
+    pub scrolling_direction: String,
+    /// Whether the first and last column have an inner gap at the edge of
+    /// the screen as well, as from Hyprland 0.57 on.
+    pub scrolling_edge_gaps: bool,
+    /// Space between the tiled windows and the edge of the usable screen:
+    /// top, right, bottom, left.
+    pub outer: [i32; 4],
+    pub border: i32,
+    /// What the tab bar takes off the top of a group.
+    pub group_bar: i32,
+    /// The layouts that are another than `layout`, by workspace selector.
+    pub elsewhere: Vec<(String, String)>,
 }
 
 impl Default for LayoutOptions {
@@ -149,57 +150,44 @@ impl Default for LayoutOptions {
             preserve_split: false,
             split_width_multiplier: 1.0,
             master_orientation: "left".to_string(),
-            master_new_status: "slave".to_string(),
-            master_new_on_top: false,
+            scrolling_direction: "right".to_string(),
+            scrolling_edge_gaps: false,
+            outer: [20; 4],
+            border: 1,
+            group_bar: 21,
+            elsewhere: vec![],
         }
     }
 }
 
 impl LayoutOptions {
-    /// What the running compositor is configured with, defaults where a
-    /// value cannot be read.
-    pub fn read(hyprctl: &dyn HyprctlClient) -> Self {
-        let d = LayoutOptions::default();
-        let num = |name: &str| hyprctl.get_option(name).and_then(|v| option_number(&v));
-        let gaps_in = num("general.gaps_in").unwrap_or(5.0);
-        let border = num("general.border_size").unwrap_or(1.0);
-        let text = |name: &str, default: &str| {
-            hyprctl
-                .get_option(name)
-                .and_then(|v| v.get("str").and_then(|s| s.as_str()).map(String::from))
-                .unwrap_or_else(|| default.to_string())
-        };
-        let flag = |name: &str, default: bool| {
-            hyprctl
-                .get_option(name)
-                .and_then(|v| {
-                    v.get("bool")
-                        .and_then(|b| b.as_bool())
-                        .or_else(|| v.get("int").and_then(|i| i.as_i64()).map(|i| i != 0))
-                })
-                .unwrap_or(default)
-        };
-        LayoutOptions {
-            layout: text("general.layout", &d.layout),
-            gap: (2.0 * gaps_in + 2.0 * border).round() as i32,
-            preserve_split: flag("dwindle.preserve_split", d.preserve_split),
-            split_width_multiplier: num("dwindle.split_width_multiplier")
-                .map(|v| v as f32)
-                .unwrap_or(d.split_width_multiplier),
-            master_orientation: text("master.orientation", &d.master_orientation),
-            master_new_status: text("master.new_status", &d.master_new_status),
-            master_new_on_top: flag("master.new_on_top", d.master_new_on_top),
+    /// These settings as they apply on one workspace.
+    pub fn on(&self, workspace: &WorkspaceRef) -> LayoutOptions {
+        let mut out = self.clone();
+        let selector = workspace.selector();
+        if let Some((_, layout)) = self.elsewhere.iter().find(|(w, _)| *w == selector) {
+            out.layout = layout.clone();
         }
+        out
     }
 
     /// The layout kind recorded in a snapshot, or `None` for a layout that
-    /// is not inferred (scrolling, center-master, a plugin's).
+    /// is not inferred (center-master, a plugin's).
     pub fn kind(&self) -> Option<String> {
-        match (self.layout.as_str(), self.master_orientation.as_str()) {
-            ("dwindle", _) => Some("dwindle".to_string()),
-            ("master", o @ ("left" | "right" | "top" | "bottom")) => Some(format!("master-{o}")),
+        match self.layout.as_str() {
+            "dwindle" => Some("dwindle".to_string()),
+            "master" if MASTER_SIDES.contains(&self.master_orientation.as_str()) => {
+                Some(format!("master-{}", self.master_orientation))
+            }
+            "scrolling" if self.scrolling_direction == "right" => Some("scrolling".to_string()),
             _ => None,
         }
+    }
+
+    /// Whether a workspace saved as `kind` is tiled the same way here. The
+    /// side of a master is a detail that rebuilding takes care of.
+    pub fn suits(&self, kind: &str) -> bool {
+        self.kind().is_some_and(|k| family(&k) == family(kind))
     }
 
     /// The orientation dwindle gives a box of this shape when nothing
@@ -213,19 +201,7 @@ impl LayoutOptions {
     }
 }
 
-/// A number from a `getoption` reply: `int`, `float`, or the first value of
-/// a `css` quadruple such as `"5 5 5 5"`.
-fn option_number(v: &serde_json::Value) -> Option<f64> {
-    v.get("int")
-        .and_then(|i| i.as_f64())
-        .or_else(|| v.get("float").and_then(|f| f.as_f64()))
-        .or_else(|| {
-            v.get("css")
-                .and_then(|c| c.as_str())
-                .and_then(|c| c.split_whitespace().next())
-                .and_then(|n| n.parse().ok())
-        })
-}
+const MASTER_SIDES: [&str; 4] = ["left", "right", "top", "bottom"];
 
 /// Pixels of slack in every comparison: rounding in the compositor, and
 /// windows that size themselves in character cells.
@@ -253,18 +229,322 @@ pub struct Inferred {
 /// straight line separates the windows somewhere — an arrangement no split
 /// tree produces.
 pub fn infer(windows: &[(usize, Rect)], opts: &LayoutOptions) -> Option<Inferred> {
-    let kind = opts.kind()?;
+    let kind = opts.kind().filter(|k| k != "scrolling")?;
     let root = Rect::bbox(windows.iter().map(|(_, r)| *r))?;
     let mut notes = Vec::new();
-    let (tree, mut confidence) = split(windows, root, opts, &mut notes)?;
-    if let Some(side) = kind.strip_prefix("master-") {
-        confidence *= master_shape(&tree, side, opts, &mut notes);
+    let (tree, confidence) = split(windows, root, opts, &mut notes)?;
+    let Some(configured) = kind.strip_prefix("master-") else {
+        return Some(Inferred {
+            tree,
+            kind,
+            confidence,
+            notes,
+        });
+    };
+    // A workspace can have its masters on another side than the settings
+    // say: a rule of its own, or a key pressed. The configured one is right
+    // unless another fits better.
+    let mut best: Option<Inferred> = None;
+    for side in [configured].into_iter().chain(MASTER_SIDES) {
+        let mut notes = notes.clone();
+        let confidence = confidence * master_shape(&tree, side, &mut notes);
+        if best.as_ref().is_none_or(|b| confidence > b.confidence) {
+            best = Some(Inferred {
+                tree: tree.clone(),
+                kind: format!("master-{side}"),
+                confidence,
+                notes,
+            });
+        }
     }
-    Some(Inferred {
-        tree,
-        kind,
-        confidence,
-        notes,
+    best
+}
+
+/// The columns of a scrolling workspace, from its tiled windows, on a screen
+/// that offers `width` pixels. `None` where windows are not in columns.
+pub fn infer_columns(
+    windows: &[(usize, Rect)],
+    width: i32,
+    opts: &LayoutOptions,
+) -> Option<Vec<LayoutColumn>> {
+    let mut sorted = windows.to_vec();
+    sorted.sort_by_key(|(i, r)| (r.x, r.y, *i));
+    let mut columns: Vec<Vec<(usize, Rect)>> = Vec::new();
+    for (i, r) in sorted {
+        match columns.last_mut() {
+            Some(c) if (c[0].1.x - r.x).abs() <= SLACK => c.push((i, r)),
+            _ => columns.push(vec![(i, r)]),
+        }
+    }
+    for pair in columns.windows(2) {
+        if pair[0][0].1.end(Axis::Horizontal) > pair[1][0].1.x + SLACK {
+            return None;
+        }
+    }
+    let last = columns.len().checked_sub(1)?;
+    let inner = opts.gap / 2 - opts.border;
+    Some(
+        columns
+            .into_iter()
+            .enumerate()
+            .map(|(n, mut column)| {
+                column.sort_by_key(|(_, r)| r.y);
+                let gap_at = |inside: bool| i32::from(inside || opts.scrolling_edge_gaps);
+                let neighbours = gap_at(n > 0) + gap_at(n < last);
+                let box_width = column[0].1.w + 2 * opts.border + inner * neighbours;
+                let share = box_width as f32 / width.max(1) as f32;
+                LayoutColumn {
+                    width: (share.clamp(0.1, 1.0) * 1000.0).round() / 1000.0,
+                    clients: column.into_iter().map(|(i, _)| i).collect(),
+                    heights: vec![],
+                }
+            })
+            .collect(),
+    )
+}
+
+/// How the tiled windows of one workspace share it, as far as it can be
+/// told: what [`capture`](crate::capture) records.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Reading {
+    pub kind: Option<String>,
+    pub tree: Option<LayoutNode>,
+    pub columns: Vec<LayoutColumn>,
+    pub confidence: f32,
+    pub notes: Vec<String>,
+}
+
+/// How the workspaces of a compositor are tiled.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tiling {
+    /// It does not say: this is worked out from where the windows are.
+    Inferred(LayoutOptions),
+    /// It says.
+    Told {
+        /// What it calls the one way it tiles.
+        kind: &'static str,
+        workspaces: Vec<Told>,
+    },
+}
+
+/// A workspace as the compositor describes it. A tile is named by its
+/// window's address, a group by that of its first tab.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Told {
+    /// By [selector](WorkspaceRef::selector).
+    pub workspace: String,
+    /// `None` for one that has no counterpart here.
+    pub windows: Option<Arrangement<String>>,
+    pub notes: Vec<String>,
+}
+
+impl Default for Tiling {
+    fn default() -> Self {
+        Tiling::Inferred(LayoutOptions::default())
+    }
+}
+
+impl Tiling {
+    /// How one workspace is tiled, as far as it can be told. The windows are
+    /// all there are on it, `(index, window)`, on `monitor`.
+    pub fn read(
+        &self,
+        workspace: &WorkspaceRef,
+        windows: &[(usize, &Window)],
+        monitor: Option<&Output>,
+    ) -> Option<Reading> {
+        match self {
+            Tiling::Inferred(opts) => read(workspace, windows, monitor, opts),
+            Tiling::Told { kind, workspaces } => {
+                let selector = workspace.selector();
+                let told = workspaces.iter().find(|t| t.workspace == selector)?;
+                let index = |address: &String| {
+                    let named = |(_, w): &&(usize, &Window)| w.address == *address;
+                    windows.iter().find(named).map(|(i, _)| *i)
+                };
+                let here = told.windows.as_ref().and_then(|a| a.keep(index));
+                if here.is_none() && told.notes.is_empty() {
+                    return None;
+                }
+                Some(Reading::of(kind, here, told.notes.clone()))
+            }
+        }
+    }
+
+    /// What kind of layout a workspace has, by name, and whether a workspace
+    /// saved with layout `kind` can be put back on it.
+    pub fn suits(&self, workspace: &WorkspaceRef, kind: &str) -> Result<(), String> {
+        let (suits, here) = match self {
+            Tiling::Inferred(opts) => {
+                let here = opts.on(workspace);
+                (here.suits(kind), here.kind().unwrap_or(here.layout))
+            }
+            Tiling::Told { kind: here, .. } => (family(here) == family(kind), here.to_string()),
+        };
+        if suits {
+            Ok(())
+        } else {
+            Err(format!("it was tiled as {kind}, and is {here} now"))
+        }
+    }
+}
+
+/// Layouts that make the same shapes. Any tree of splits is one, whoever
+/// drew it.
+fn family(kind: &str) -> &str {
+    match kind.split('-').next().unwrap_or(kind) {
+        "dwindle" | "tree" => "tree",
+        other => other,
+    }
+}
+
+/// Read a workspace from where its windows are, `(index, window)`, tiled
+/// ones and others, on the monitor it is on.
+pub fn read(
+    workspace: &WorkspaceRef,
+    windows: &[(usize, &Window)],
+    monitor: Option<&Output>,
+    opts: &LayoutOptions,
+) -> Option<Reading> {
+    let opts = opts.on(workspace);
+    let area = monitor.map(|m| tiled_area(m, &opts));
+    let tiles = tiles(windows, area, &opts);
+    let (tiles, mut notes) = match tiles {
+        Ok(tiles) if tiles.is_empty() => return None,
+        Ok(tiles) => (tiles, vec![]),
+        Err(why) => (vec![], vec![why]),
+    };
+    let mut out = Reading {
+        kind: opts.kind(),
+        ..Default::default()
+    };
+    if out.kind.as_deref() == Some("scrolling") {
+        if let Some(columns) = area
+            .filter(|_| !tiles.is_empty())
+            .and_then(|a| infer_columns(&tiles, a.w + 2 * opts.border, &opts))
+        {
+            out.columns = columns;
+            out.confidence = 1.0;
+        }
+    } else if let Some(inferred) = (!tiles.is_empty()).then(|| infer(&tiles, &opts)).flatten() {
+        out.kind = Some(inferred.kind);
+        out.tree = Some(inferred.tree);
+        out.confidence = inferred.confidence;
+        notes.extend(inferred.notes);
+    }
+    out.notes = notes;
+    Some(out)
+}
+
+/// Where windows can be tiled on a monitor, as the rectangle a single one
+/// would have.
+fn tiled_area(m: &Output, opts: &LayoutOptions) -> Rect {
+    let turned = m.transform % 2 == 1;
+    let (w, h) = if turned {
+        (m.height, m.width)
+    } else {
+        (m.width, m.height)
+    };
+    let logical = |px: u32| (px as f32 / m.scale.max(0.1)).round() as i32;
+    let [left, top, right, bottom] = m.reserved;
+    let [out_top, out_right, out_bottom, out_left] = opts.outer;
+    let b = opts.border;
+    Rect {
+        x: m.x + left + out_left + b,
+        y: m.y + top + out_top + b,
+        w: logical(w) - left - right - out_left - out_right - 2 * b,
+        h: logical(h) - top - bottom - out_top - out_bottom - 2 * b,
+    }
+}
+
+/// The tiles of a workspace, each named by the window that stands for it: a
+/// group by its first tab, with its tab bar counted in, and a window that is
+/// fullscreen by the space the others leave free.
+pub fn tiles(
+    windows: &[(usize, &Window)],
+    area: Option<Rect>,
+    opts: &LayoutOptions,
+) -> Result<Vec<(usize, Rect)>, String> {
+    let mut out: Vec<(usize, Rect)> = Vec::new();
+    let mut covered: Option<usize> = None;
+    for (index, w) in windows.iter().filter(|(_, w)| !w.floating) {
+        let first = w
+            .grouped
+            .iter()
+            .find(|a| windows.iter().any(|(_, o)| o.address == **a));
+        if first.is_some_and(|a| *a != w.address) {
+            continue;
+        }
+        let member = |o: &&(usize, &Window)| w.grouped.contains(&o.1.address);
+        let fullscreen =
+            w.fullscreen > 0 || windows.iter().filter(member).any(|(_, o)| o.fullscreen > 0);
+        if fullscreen {
+            if covered.replace(*index).is_some() {
+                return Err("two windows were fullscreen".into());
+            }
+            continue;
+        }
+        let mut rect = Rect::new(w.at, w.size);
+        if !w.grouped.is_empty() {
+            rect.y -= opts.group_bar;
+            rect.h += opts.group_bar;
+        }
+        out.push((*index, rect));
+    }
+    if let Some(index) = covered {
+        let others: Vec<Rect> = out.iter().map(|(_, r)| *r).collect();
+        let left = area
+            .and_then(|a| hole(a, &others, opts.gap))
+            .ok_or("a window was fullscreen, and where it is tiled could not be told")?;
+        out.push((index, left));
+    }
+    Ok(out)
+}
+
+/// The one rectangle that `others` leave free of `area`.
+fn hole(area: Rect, others: &[Rect], gap: i32) -> Option<Rect> {
+    // With half a gap around every window they touch, and what is left is
+    // the missing one's.
+    let half = gap / 2;
+    let grown = |r: &Rect| (r.x - half, r.y - half, r.x + r.w + half, r.y + r.h + half);
+    let (x0, y0, x1, y1) = grown(&area);
+    let boxes: Vec<_> = others.iter().map(grown).collect();
+    let mut xs: Vec<i32> = vec![x0, x1];
+    let mut ys: Vec<i32> = vec![y0, y1];
+    for b in &boxes {
+        xs.extend([b.0.clamp(x0, x1), b.2.clamp(x0, x1)]);
+        ys.extend([b.1.clamp(y0, y1), b.3.clamp(y0, y1)]);
+    }
+    for line in [&mut xs, &mut ys] {
+        line.sort_unstable();
+        line.dedup();
+    }
+    let mut free = Vec::new();
+    for x in xs.windows(2).filter(|x| x[1] - x[0] > SLACK) {
+        for y in ys.windows(2).filter(|y| y[1] - y[0] > SLACK) {
+            let (cx, cy) = ((x[0] + x[1]) / 2, (y[0] + y[1]) / 2);
+            if !boxes
+                .iter()
+                .any(|b| b.0 <= cx && cx < b.2 && b.1 <= cy && cy < b.3)
+            {
+                free.push(Rect {
+                    x: x[0],
+                    y: y[0],
+                    w: x[1] - x[0],
+                    h: y[1] - y[0],
+                });
+            }
+        }
+    }
+    let all = Rect::bbox(free.iter().copied())?;
+    let covered: i64 = free.iter().map(|r| i64::from(r.w) * i64::from(r.h)).sum();
+    let whole = i64::from(all.w) * i64::from(all.h);
+    // Rounding leaves slivers; anything more is not one window's place.
+    (covered * 100 >= whole * 95).then_some(Rect {
+        x: all.x + half,
+        y: all.y + half,
+        w: all.w - 2 * half,
+        h: all.h - 2 * half,
     })
 }
 
@@ -415,20 +695,8 @@ fn cuts(windows: &[(usize, Rect)], axis: Axis) -> Vec<(Group, Group)> {
 
 /// How well a tree fits the master layout: masters on the configured side,
 /// and each side one row or column.
-fn master_shape(
-    tree: &LayoutNode,
-    side: &str,
-    opts: &LayoutOptions,
-    notes: &mut Vec<String>,
-) -> f32 {
+fn master_shape(tree: &LayoutNode, side: &str, notes: &mut Vec<String>) -> f32 {
     let mut quality = 1.0;
-    if opts.master_new_status != "slave" || opts.master_new_on_top {
-        notes.push(format!(
-            "master:new_status is {} and new_on_top {}; replay assumes slave and false",
-            opts.master_new_status, opts.master_new_on_top
-        ));
-        quality *= 0.5;
-    }
     let LayoutNode::Split { axis, a, b, .. } = tree else {
         return quality;
     };
@@ -473,117 +741,108 @@ pub fn leaves(node: &LayoutNode) -> Vec<usize> {
     }
 }
 
-fn first_leaf(node: &LayoutNode) -> usize {
-    match node {
-        LayoutNode::Leaf { client } => *client,
-        LayoutNode::Split { a, .. } => first_leaf(a),
+/// What a saved workspace is rebuilt into: its tiles, each named by a saved
+/// window's index. `None` when nothing was read.
+pub fn saved(ws: &Workspace) -> Option<Arrangement<usize>> {
+    if !ws.columns.is_empty() {
+        return Some(Arrangement::Columns(
+            ws.columns
+                .iter()
+                .map(|c| Column {
+                    share: c.width,
+                    tiles: c.clients.clone(),
+                    heights: c.heights.clone(),
+                })
+                .collect(),
+        ));
     }
+    arrangement(ws.layout.as_ref()?, ws.layout_kind.as_deref()?)
 }
 
-/// One step of rebuilding a tree.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ReplayOp {
-    /// Launch this window and wait until it maps.
-    Spawn(usize),
-    /// Focus this window, then send the layout message.
-    Message { focus: usize, message: String },
-}
-
-/// The steps that rebuild `tree` on an empty workspace.
-pub fn replay(tree: &LayoutNode, kind: &str) -> Vec<ReplayOp> {
-    let mut ops = Vec::new();
-    match kind.strip_prefix("master-") {
-        None => {
-            ops.push(ReplayOp::Spawn(first_leaf(tree)));
-            dwindle(tree, &mut ops);
+impl Reading {
+    /// What a compositor said, as if it had been read.
+    fn of(kind: &str, windows: Option<Arrangement<usize>>, notes: Vec<String>) -> Self {
+        let mut out = Reading {
+            kind: Some(kind.to_string()),
+            notes,
+            ..Default::default()
+        };
+        match windows {
+            Some(Arrangement::Tree(tree)) => out.tree = Some(nodes(&tree)),
+            Some(Arrangement::Columns(columns)) => {
+                out.columns = columns
+                    .into_iter()
+                    .map(|c| LayoutColumn {
+                        width: c.share,
+                        clients: c.tiles,
+                        heights: c.heights,
+                    })
+                    .collect();
+            }
+            // Nobody who has masters says so.
+            Some(Arrangement::Master { .. }) | None => return out,
         }
-        Some(side) => master(tree, side, &mut ops),
+        out.confidence = 1.0;
+        out
     }
-    ops
+
+    pub fn arrangement(&self) -> Option<Arrangement<usize>> {
+        saved(&Workspace {
+            workspace: WorkspaceRef::new(0, ""),
+            monitor: String::new(),
+            layout: self.tree.clone(),
+            columns: self.columns.clone(),
+            layout_kind: self.kind.clone(),
+            layout_confidence: None,
+        })
+    }
 }
 
-/// Each split: focus its first window, preselect the side the second opens
-/// on, launch the second, and set the ratio while both are single windows.
-fn dwindle(node: &LayoutNode, ops: &mut Vec<ReplayOp>) {
-    let LayoutNode::Split { axis, ratio, a, b } = node else {
-        return;
+fn arrangement(tree: &LayoutNode, kind: &str) -> Option<Arrangement<usize>> {
+    let side = match kind.strip_prefix("master-") {
+        None => return Some(Arrangement::Tree(splits(tree))),
+        Some("left") => Direction::Left,
+        Some("right") => Direction::Right,
+        Some("top") => Direction::Up,
+        Some("bottom") => Direction::Down,
+        Some(_) => return None,
     };
-    let (first, second) = (first_leaf(a), first_leaf(b));
-    let direction = match axis {
-        Axis::Horizontal => "r",
-        Axis::Vertical => "d",
-    };
-    ops.push(ReplayOp::Message {
-        focus: first,
-        message: format!("preselect {direction}"),
-    });
-    ops.push(ReplayOp::Spawn(second));
-    ops.push(ReplayOp::Message {
-        focus: first,
-        message: format!("splitratio {:.3} exact", (ratio * 2.0).clamp(0.1, 1.9)),
-    });
-    dwindle(a, ops);
-    dwindle(b, ops);
-}
-
-/// Masters first, then the stack, in order — the layout appends each new
-/// window to the stack — then the extra masters promoted, the orientation and
-/// the master's share set.
-fn master(tree: &LayoutNode, side: &str, ops: &mut Vec<ReplayOp>) {
-    let (masters, stack, fraction) = match tree {
-        LayoutNode::Leaf { client } => (vec![*client], vec![], None),
+    let (masters, stack, share) = match tree {
+        LayoutNode::Leaf { client } => (vec![*client], vec![], 0.5),
         LayoutNode::Split { ratio, a, b, .. } => match side {
-            "left" | "top" => (leaves(a), leaves(b), Some(*ratio)),
-            _ => (leaves(b), leaves(a), Some(1.0 - *ratio)),
+            Direction::Left | Direction::Up => (leaves(a), leaves(b), *ratio),
+            _ => (leaves(b), leaves(a), 1.0 - *ratio),
         },
     };
-    for &client in masters.iter().chain(&stack) {
-        ops.push(ReplayOp::Spawn(client));
-    }
-    let lead = masters[0];
-    for &extra in &masters[1..] {
-        ops.push(ReplayOp::Message {
-            focus: extra,
-            message: "addmaster".to_string(),
-        });
-    }
-    ops.push(ReplayOp::Message {
-        focus: lead,
-        message: format!("orientation{side}"),
-    });
-    if let Some(f) = fraction.filter(|_| !stack.is_empty()) {
-        ops.push(ReplayOp::Message {
-            focus: lead,
-            message: format!("mfact exact {:.3}", f.clamp(0.05, 0.95)),
-        });
+    Some(Arrangement::Master {
+        side,
+        share,
+        masters,
+        stack,
+    })
+}
+
+fn nodes(split: &Split<usize>) -> LayoutNode {
+    match split {
+        Split::Tile(client) => LayoutNode::Leaf { client: *client },
+        Split::Pair { axis, ratio, a, b } => LayoutNode::Split {
+            axis: *axis,
+            ratio: *ratio,
+            a: Box::new(nodes(a)),
+            b: Box::new(nodes(b)),
+        },
     }
 }
 
-/// Whether two trees describe the same arrangement: the same splits over the
-/// same windows, ratios within `tolerance`.
-pub fn same(a: &LayoutNode, b: &LayoutNode, tolerance: f32) -> bool {
-    match (a, b) {
-        (LayoutNode::Leaf { client: x }, LayoutNode::Leaf { client: y }) => x == y,
-        (
-            LayoutNode::Split {
-                axis: ax,
-                ratio: ra,
-                a: a1,
-                b: b1,
-            },
-            LayoutNode::Split {
-                axis: bx,
-                ratio: rb,
-                a: a2,
-                b: b2,
-            },
-        ) => {
-            ax == bx
-                && (ra - rb).abs() <= tolerance
-                && same(a1, a2, tolerance)
-                && same(b1, b2, tolerance)
-        }
-        _ => false,
+fn splits(node: &LayoutNode) -> Split<usize> {
+    match node {
+        LayoutNode::Leaf { client } => Split::Tile(*client),
+        LayoutNode::Split { axis, ratio, a, b } => Split::Pair {
+            axis: *axis,
+            ratio: *ratio,
+            a: Box::new(splits(a)),
+            b: Box::new(splits(b)),
+        },
     }
 }
 
@@ -781,7 +1040,7 @@ pub(crate) mod tests {
     #[test]
     fn a_layout_kind_inference_does_not_understand_is_left_alone() {
         let o = LayoutOptions {
-            layout: "scrolling".into(),
+            layout: "somebody's plugin".into(),
             ..opts()
         };
         assert_eq!(infer(&[(0, SCREEN)], &o), None);
@@ -791,29 +1050,6 @@ pub(crate) mod tests {
             ..opts()
         };
         assert_eq!(center.kind(), None);
-    }
-
-    #[test]
-    fn options_are_read_from_getoption_replies() {
-        let mut hypr = crate::hyprctl::mock::MockHyprctl::default();
-        for (k, v) in [
-            ("general.gaps_in", serde_json::json!({"css": "8 8 8 8"})),
-            ("general.border_size", serde_json::json!({"int": 2})),
-            ("dwindle.preserve_split", serde_json::json!({"bool": true})),
-            ("general.layout", serde_json::json!({"str": "master"})),
-            ("master.orientation", serde_json::json!({"str": "right"})),
-        ] {
-            hypr.options.insert(k.to_string(), v);
-        }
-        let o = LayoutOptions::read(&hypr);
-        assert_eq!(o.gap, 20);
-        assert!(o.preserve_split);
-        assert_eq!(o.kind().as_deref(), Some("master-right"));
-        assert_eq!(
-            LayoutOptions::read(&crate::hyprctl::mock::MockHyprctl::default()),
-            LayoutOptions::default(),
-            "unreadable options are Hyprland's defaults"
-        );
     }
 
     /// xorshift: deterministic, so a failure reproduces.
@@ -884,42 +1120,82 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_dwindle_tree_replays_split_by_split() {
-        // A | (B over C)
-        let tree = node(
-            Axis::Horizontal,
-            0.6,
-            leaf(0),
-            node(Axis::Vertical, 0.3, leaf(1), leaf(2)),
-        );
-        assert_eq!(
-            replay(&tree, "dwindle"),
-            vec![
-                ReplayOp::Spawn(0),
-                ReplayOp::Message {
-                    focus: 0,
-                    message: "preselect r".into()
-                },
-                ReplayOp::Spawn(1),
-                ReplayOp::Message {
-                    focus: 0,
-                    message: "splitratio 1.200 exact".into()
-                },
-                ReplayOp::Message {
-                    focus: 1,
-                    message: "preselect d".into()
-                },
-                ReplayOp::Spawn(2),
-                ReplayOp::Message {
-                    focus: 1,
-                    message: "splitratio 0.600 exact".into()
-                },
-            ]
-        );
+    fn columns_have_the_widths_they_were_given_with_gaps_at_the_edges_too() {
+        // Hyprland 0.57: 1880 usable, a border of 1, gaps of 5 on both sides.
+        let on = |shares: &[f32], edge_gaps: bool| {
+            let mut x = 0.0;
+            let mut windows = Vec::new();
+            for (n, share) in shares.iter().enumerate() {
+                let width = share * 1880.0;
+                let left = if n == 0 && !edge_gaps { 1.0 } else { 6.0 };
+                let right = if n + 1 == shares.len() && !edge_gaps {
+                    1.0
+                } else {
+                    6.0
+                };
+                let (at, w) = (x + left, width - left - right);
+                windows.push((n, Rect::new([at as i32, 0], [w as i32, 900])));
+                x += width;
+            }
+            let o = LayoutOptions {
+                gap: 12,
+                border: 1,
+                scrolling_edge_gaps: edge_gaps,
+                ..opts()
+            };
+            let columns = infer_columns(&windows, 1880, &o).unwrap();
+            columns.iter().map(|c| c.width).collect::<Vec<_>>()
+        };
+        for edge_gaps in [false, true] {
+            assert_eq!(on(&[0.3, 0.7, 0.5, 1.0], edge_gaps), [0.3, 0.7, 0.5, 1.0]);
+            assert_eq!(on(&[1.0], edge_gaps), [1.0]);
+        }
     }
 
     #[test]
-    fn a_master_tree_replays_masters_then_stack() {
+    fn a_master_layout_is_read_with_its_side_and_masters() {
+        let o = LayoutOptions {
+            layout: "master".into(),
+            ..opts()
+        };
+        // Recorded: one master at mfact 0.55 on the left, two in the stack.
+        let mut windows = vec![
+            (0, Rect::new([21, 21], [1027, 1038])),
+            (1, Rect::new([1060, 21], [839, 513])),
+            (2, Rect::new([1060, 546], [839, 513])),
+        ];
+        let got = infer(&windows, &o).unwrap();
+        assert_eq!(got.kind, "master-left");
+        assert!(got.confidence > 0.99, "{got:?}");
+        let Some(Arrangement::Master {
+            side: Direction::Left,
+            share,
+            masters,
+            stack,
+        }) = arrangement(&got.tree, &got.kind)
+        else {
+            panic!("{got:?}")
+        };
+        assert_eq!((masters, stack), (vec![0], vec![1, 2]));
+        assert!((share - 0.55).abs() < 0.01, "{share}");
+
+        // The master on the right, whatever the settings say.
+        for (_, r) in &mut windows {
+            r.x = 21 + 1899 - (r.x + r.w);
+        }
+        let got = infer(&windows, &o).unwrap();
+        assert_eq!(got.kind, "master-left", "either may be the master: {got:?}");
+        windows.push((3, Rect::new([1060, 546], [839, 513])));
+        let on_top = vec![
+            (0, Rect::new([21, 21], [1878, 600])),
+            (1, Rect::new([21, 633], [933, 426])),
+            (2, Rect::new([966, 633], [933, 426])),
+        ];
+        assert_eq!(infer(&on_top, &o).unwrap().kind, "master-top");
+    }
+
+    #[test]
+    fn a_tree_becomes_masters_and_stack() {
         // Masters 0 and 1 on the right, stack 2 and 3 on the left.
         let tree = node(
             Axis::Horizontal,
@@ -928,76 +1204,141 @@ pub(crate) mod tests {
             node(Axis::Vertical, 0.5, leaf(0), leaf(1)),
         );
         assert_eq!(
-            replay(&tree, "master-right"),
-            vec![
-                ReplayOp::Spawn(0),
-                ReplayOp::Spawn(1),
-                ReplayOp::Spawn(2),
-                ReplayOp::Spawn(3),
-                ReplayOp::Message {
-                    focus: 1,
-                    message: "addmaster".into()
-                },
-                ReplayOp::Message {
-                    focus: 0,
-                    message: "orientationright".into()
-                },
-                ReplayOp::Message {
-                    focus: 0,
-                    message: "mfact exact 0.600".into()
-                },
-            ]
+            arrangement(&tree, "master-right"),
+            Some(Arrangement::Master {
+                side: Direction::Right,
+                share: 0.6,
+                masters: vec![0, 1],
+                stack: vec![2, 3],
+            })
         );
     }
 
     #[test]
-    fn a_master_layout_is_inferred_with_its_side() {
-        let o = LayoutOptions {
-            layout: "master".into(),
-            ..opts()
+    fn arrangements_compare_by_shape_windows_and_ratio() {
+        use crate::compositor::alike;
+        let of = |axis, ratio, a, b| {
+            arrangement(&node(axis, ratio, leaf(a), leaf(b)), "dwindle").unwrap()
         };
-        // Recorded: one master at mfact 0.55 on the left, two in the stack.
-        let windows = vec![
-            (0, Rect::new([21, 21], [1027, 1038])),
-            (1, Rect::new([1060, 21], [839, 513])),
-            (2, Rect::new([1060, 546], [839, 513])),
-        ];
-        let got = infer(&windows, &o).unwrap();
-        assert_eq!(got.kind, "master-left");
-        assert!(got.confidence > 0.99, "{got:?}");
-        let ops = replay(&got.tree, &got.kind);
-        assert_eq!(
-            &ops[..3],
-            &[ReplayOp::Spawn(0), ReplayOp::Spawn(1), ReplayOp::Spawn(2)]
+        let a = of(Axis::Horizontal, 0.5, 0, 1);
+        assert!(alike(&a, &of(Axis::Horizontal, 0.52, 0, 1), 0.05));
+        assert!(!alike(&a, &of(Axis::Horizontal, 0.6, 0, 1), 0.05));
+        assert!(!alike(&a, &of(Axis::Vertical, 0.5, 0, 1), 0.05));
+        assert!(!alike(&a, &of(Axis::Horizontal, 0.5, 1, 0), 0.05));
+    }
+
+    #[test]
+    fn what_is_left_of_an_arrangement_closes_up() {
+        let tree = node(
+            Axis::Horizontal,
+            0.6,
+            leaf(0),
+            node(Axis::Vertical, 0.3, leaf(1), leaf(2)),
         );
-        let ReplayOp::Message { message, .. } = ops.last().unwrap() else {
+        let all = arrangement(&tree, "dwindle").unwrap();
+        let left = all.keep(|i| (*i != 1).then_some(*i)).unwrap();
+        assert_eq!(
+            left,
+            arrangement(&node(Axis::Horizontal, 0.6, leaf(0), leaf(2)), "dwindle").unwrap()
+        );
+        assert_eq!(all.keep(|_| None::<usize>), None);
+        let master = arrangement(&tree, "master-left").unwrap();
+        let Arrangement::Master { masters, stack, .. } =
+            master.keep(|i| (*i != 0).then_some(*i)).unwrap()
+        else {
             panic!()
         };
-        assert!(message.starts_with("mfact exact 0.55"), "{message}");
+        assert_eq!((masters, stack), (vec![1], vec![2]), "somebody leads");
+    }
+
+    fn window(address: &str, at: [i32; 2], size: [i32; 2]) -> Window {
+        serde_json::from_value(serde_json::json!({
+            "address": address, "class": address, "at": at, "size": size,
+            "workspace": {"id": 3, "name": "3"}, "pid": 1,
+        }))
+        .unwrap()
+    }
+
+    fn screen() -> Output {
+        serde_json::from_value(serde_json::json!({
+            "id": 0, "name": "MAIN", "width": 1920, "height": 1080,
+        }))
+        .unwrap()
+    }
+
+    fn read_all(windows: &[Window], opts: &LayoutOptions) -> Reading {
+        let windows: Vec<(usize, &Window)> = windows.iter().enumerate().collect();
+        read(&WorkspaceRef::new(3, "3"), &windows, Some(&screen()), opts).unwrap()
     }
 
     #[test]
-    fn trees_compare_by_shape_windows_and_ratio() {
-        let a = node(Axis::Horizontal, 0.5, leaf(0), leaf(1));
-        assert!(same(
-            &a,
-            &node(Axis::Horizontal, 0.52, leaf(0), leaf(1)),
-            0.05
-        ));
-        assert!(!same(
-            &a,
-            &node(Axis::Horizontal, 0.6, leaf(0), leaf(1)),
-            0.05
-        ));
-        assert!(!same(
-            &a,
-            &node(Axis::Vertical, 0.5, leaf(0), leaf(1)),
-            0.05
-        ));
-        assert!(!same(
-            &a,
-            &node(Axis::Horizontal, 0.5, leaf(1), leaf(0)),
-            0.05
-        ));
+    fn a_group_is_one_tile_with_its_tab_bar() {
+        // Recorded in 0.56.2: b and d in a group beside a over c.
+        let mut windows = vec![
+            window("a", [21, 21], [933, 513]),
+            window("b", [966, 42], [933, 1017]),
+            window("c", [21, 546], [933, 513]),
+            window("d", [966, 42], [933, 1017]),
+        ];
+        for i in [1, 3] {
+            windows[i].grouped = vec!["d".into(), "b".into()];
+        }
+        let got = read_all(&windows, &opts());
+        assert_eq!(leaves(got.tree.as_ref().unwrap()), vec![0, 2, 3]);
+        assert!(got.confidence > 0.99, "{got:?}");
+    }
+
+    #[test]
+    fn a_window_behind_a_fullscreen_one_is_where_the_others_leave_room() {
+        let mut windows = vec![
+            window("a", [21, 21], [933, 253]),
+            window("b", [0, 0], [1920, 1080]),
+            window("c", [21, 286], [651, 773]),
+            window("d", [684, 286], [270, 773]),
+        ];
+        windows[1].fullscreen = 2;
+        let got = read_all(&windows, &opts());
+        assert!(got.confidence > 0.99, "{got:?}");
+        assert_eq!(leaves(got.tree.as_ref().unwrap()), vec![0, 2, 3, 1]);
+        // One window's place cannot be two windows'.
+        windows[2].fullscreen = 2;
+        let got = read_all(&windows, &opts());
+        assert_eq!((got.tree, got.confidence), (None, 0.0));
+        // Nor an L.
+        windows[2].fullscreen = 0;
+        windows.remove(0);
+        assert_eq!(read_all(&windows, &opts()).tree, None);
+    }
+
+    #[test]
+    fn columns_are_read_with_their_widths() {
+        // Recorded in 0.56.2 at 0.3, 0.7, 0.5, 1.0 and 0.4, scrolled to the end.
+        let windows = [
+            window("f", [1154, 21], [745, 1038]),
+            window("i", [-3551, 21], [557, 1038]),
+            window("g", [-2982, 21], [1304, 1038]),
+            window("e", [-1666, 21], [928, 513]),
+            window("h", [-726, 21], [1868, 1038]),
+            window("k", [-1666, 546], [928, 513]),
+        ];
+        let mut o = opts();
+        o.elsewhere = vec![("3".into(), "scrolling".into())];
+        let got = read_all(&windows, &o);
+        assert_eq!(got.kind.as_deref(), Some("scrolling"));
+        let columns: Vec<(f32, Vec<usize>)> = got
+            .columns
+            .into_iter()
+            .map(|c| (c.width, c.clients))
+            .collect();
+        assert_eq!(
+            columns,
+            vec![
+                (0.3, vec![1]),
+                (0.7, vec![2]),
+                (0.5, vec![3, 5]),
+                (1.0, vec![4]),
+                (0.4, vec![0]),
+            ]
+        );
     }
 }

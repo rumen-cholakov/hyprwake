@@ -1,0 +1,13 @@
+# For vim started in a directory where `:mksession` left a Session.vim: opens
+# that instead of whatever the command line named. A session file is a script,
+# and vim runs it, so mind whose directories you open vim in.
+# Tested with vim 9.2.
+[adapter]
+name = "vim-session"
+version = 1
+description = "Reopen vim on the Session.vim in its directory, where there is one"
+
+[tui.resume.vim]
+id_command = ["sh", "-c", "[ -f \"$1/Session.vim\" ] && echo Session.vim", "sh", "{cwd}"]
+args = ["-S", "{id}"]
+strip_flags = ["-S"]

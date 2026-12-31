@@ -1,12 +1,13 @@
 [package]
 name = "hyprwake"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Save and restore Hyprland sessions: windows, workspaces, terminal directories and TUIs"
+rust-version = "1.89"
+description = "Save and restore Hyprland, sway and niri sessions: windows, workspaces, terminal directories and TUIs"
 license = "MIT"
 repository = "https://github.com/rumen-cholakov/hyprwake"
 readme = "README.md"
-keywords = ["hyprland", "wayland", "session", "restore"]
+keywords = ["hyprland", "sway", "niri", "wayland", "session"]
 categories = ["command-line-utilities"]
 
 [features]
@@ -15,6 +16,7 @@ testing = []
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
+clap_complete = "4.5"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.0"
@@ -22,8 +24,38 @@ dirs = "6.0"
 chrono = { version = "0.4", features = ["serde"] }
 which = "8.0"
 thiserror = "2"
+# Post-quantum keys only: no classic X25519, no SSH, no plugins.
+age = { version = "0.13", default-features = false, features = ["armor"] }
+sha2 = "0.11"
+clap_mangen = "0.3.4"
 
 [dev-dependencies]
 tempfile = "3"
 assert_cmd = "2"
 predicates = "3"
+
+[package.metadata.deb]
+maintainer = "Rumen Cholakov <https://github.com/rumen-cholakov>"
+section = "utils"
+depends = "$auto"
+suggests = "hyprland | sway | niri, sqlite3"
+# Without it, this is the whole README.
+extended-description = """\
+Hyprwake remembers the windows of a Wayland desktop: which were open, on which
+workspace and in which layout, which directory each terminal was in and what it
+was running. After a reboot it puts them back."""
+# `cargo deb` runs no commands, so the workflow writes these first.
+assets = [
+  ["target/release/hyprwake", "usr/bin/", "755"],
+  ["target/dist/man/*.1", "usr/share/man/man1/", "644"],
+  ["target/dist/hyprwake.bash", "usr/share/bash-completion/completions/hyprwake", "644"],
+  ["target/dist/_hyprwake", "usr/share/zsh/vendor-completions/", "644"],
+  ["target/dist/hyprwake.fish", "usr/share/fish/vendor_completions.d/", "644"],
+  ["README.md", "usr/share/doc/hyprwake/", "644"],
+  ["CHANGELOG.md", "usr/share/doc/hyprwake/", "644"],
+]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

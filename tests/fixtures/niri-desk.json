@@ -1,0 +1,263 @@
+{
+ "windows": [
+  {
+   "id": 2,
+   "title": "foot",
+   "app_id": "a",
+   "pid": 98,
+   "workspace_id": 1,
+   "is_focused": false,
+   "is_floating": false,
+   "is_urgent": false,
+   "layout": {
+    "pos_in_scrolling_layout": [
+     1,
+     1
+    ],
+    "tile_size": [
+     396.0,
+     671.0
+    ],
+    "window_size": [
+     396,
+     671
+    ],
+    "tile_pos_in_workspace_view": null,
+    "window_offset_in_tile": [
+     0.0,
+     0.0
+    ]
+   },
+   "focus_timestamp": {
+    "secs": 188655,
+    "nanos": 399461797
+   }
+  },
+  {
+   "id": 5,
+   "title": "foot",
+   "app_id": "d",
+   "pid": 156,
+   "workspace_id": 1,
+   "is_focused": true,
+   "is_floating": false,
+   "is_urgent": false,
+   "layout": {
+    "pos_in_scrolling_layout": [
+     3,
+     1
+    ],
+    "tile_size": [
+     624.0,
+     671.0
+    ],
+    "window_size": [
+     624,
+     671
+    ],
+    "tile_pos_in_workspace_view": null,
+    "window_offset_in_tile": [
+     0.0,
+     0.0
+    ]
+   },
+   "focus_timestamp": {
+    "secs": 188655,
+    "nanos": 637724536
+   }
+  },
+  {
+   "id": 4,
+   "title": "foot",
+   "app_id": "c",
+   "pid": 137,
+   "workspace_id": 1,
+   "is_focused": false,
+   "is_floating": false,
+   "is_urgent": false,
+   "layout": {
+    "pos_in_scrolling_layout": [
+     2,
+     2
+    ],
+    "tile_size": [
+     624.0,
+     461.0
+    ],
+    "window_size": [
+     624,
+     461
+    ],
+    "tile_pos_in_workspace_view": null,
+    "window_offset_in_tile": [
+     0.0,
+     0.0
+    ]
+   },
+   "focus_timestamp": {
+    "secs": 188655,
+    "nanos": 556228995
+   }
+  },
+  {
+   "id": 3,
+   "title": "foot",
+   "app_id": "b",
+   "pid": 117,
+   "workspace_id": 1,
+   "is_focused": false,
+   "is_floating": false,
+   "is_urgent": false,
+   "layout": {
+    "pos_in_scrolling_layout": [
+     2,
+     1
+    ],
+    "tile_size": [
+     624.0,
+     191.0
+    ],
+    "window_size": [
+     624,
+     191
+    ],
+    "tile_pos_in_workspace_view": null,
+    "window_offset_in_tile": [
+     0.0,
+     0.0
+    ]
+   },
+   "focus_timestamp": {
+    "secs": 188655,
+    "nanos": 475615333
+   }
+  },
+  {
+   "id": 6,
+   "title": "foot",
+   "app_id": "f",
+   "pid": 175,
+   "workspace_id": 1,
+   "is_focused": false,
+   "is_floating": true,
+   "is_urgent": false,
+   "layout": {
+    "pos_in_scrolling_layout": null,
+    "tile_size": [
+     624.0,
+     671.0
+    ],
+    "window_size": [
+     624,
+     671
+    ],
+    "tile_pos_in_workspace_view": [
+     648.0,
+     17.0
+    ],
+    "window_offset_in_tile": [
+     0.0,
+     0.0
+    ]
+   },
+   "focus_timestamp": {
+    "secs": 188655,
+    "nanos": 764602190
+   }
+  },
+  {
+   "id": 7,
+   "title": "foot",
+   "app_id": "m",
+   "pid": 194,
+   "workspace_id": 2,
+   "is_focused": false,
+   "is_floating": false,
+   "is_urgent": false,
+   "layout": {
+    "pos_in_scrolling_layout": [
+     1,
+     1
+    ],
+    "tile_size": [
+     624.0,
+     671.0
+    ],
+    "window_size": [
+     624,
+     671
+    ],
+    "tile_pos_in_workspace_view": null,
+    "window_offset_in_tile": [
+     0.0,
+     0.0
+    ]
+   },
+   "focus_timestamp": {
+    "secs": 188655,
+    "nanos": 911571836
+   }
+  }
+ ],
+ "workspaces": [
+  {
+   "id": 2,
+   "idx": 2,
+   "name": "mail",
+   "output": "winit",
+   "is_urgent": false,
+   "is_active": false,
+   "is_focused": false,
+   "active_window_id": 7
+  },
+  {
+   "id": 3,
+   "idx": 3,
+   "name": null,
+   "output": "winit",
+   "is_urgent": false,
+   "is_active": false,
+   "is_focused": false,
+   "active_window_id": null
+  },
+  {
+   "id": 1,
+   "idx": 1,
+   "name": null,
+   "output": "winit",
+   "is_urgent": false,
+   "is_active": true,
+   "is_focused": true,
+   "active_window_id": 5
+  }
+ ],
+ "outputs": {
+  "winit": {
+   "name": "winit",
+   "make": "Smithay",
+   "model": "Winit",
+   "serial": null,
+   "physical_size": null,
+   "modes": [
+    {
+     "width": 1272,
+     "height": 688,
+     "refresh_rate": 60000,
+     "is_preferred": true
+    }
+   ],
+   "current_mode": 0,
+   "is_custom_mode": true,
+   "vrr_supported": false,
+   "vrr_enabled": false,
+   "logical": {
+    "x": 0,
+    "y": 0,
+    "width": 1272,
+    "height": 688,
+    "scale": 1.0,
+    "transform": "Flipped180"
+   }
+  }
+ }
+}

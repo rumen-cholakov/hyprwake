@@ -1,0 +1,62 @@
+name: Compositor
+
+# Round trips in a real Hyprland, sway and niri. The runners have no GPU and
+# need none: vgem is a device for Mesa to draw on in software, and
+# tests/headless knows what to do with it. In an Arch container, because that
+# is where current compositors are.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  headless:
+    name: Headless Hyprland, sway and niri
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build
+
+      # From kernel 7.0 on the runners have the module; before, it was in a
+      # package of its own.
+      - name: A graphics device without a GPU
+        run: |
+          sudo modprobe vgem || {
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe vgem
+          }
+          sudo udevadm settle
+          sudo chmod a+rw /dev/dri/*
+          readlink -f /sys/class/drm/renderD*
+          # Ubuntu keeps user namespaces, which bubblewrap is made of, from
+          # programs it has no profile for.
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+
+      # Privileged for bubblewrap's namespaces, not for root: Hyprland does
+      # not run as root, so somebody else runs the suites.
+      - name: Suites
+        run: |
+          node=$(readlink -f /sys/class/drm/renderD* | grep /vgem/)
+          docker run --rm --privileged -v /dev/dri:/dev/dri -v "$PWD:/src:ro" \
+            -e HEADLESS_RENDER="/dev/dri/${node##*/}" archlinux:latest bash -ec '
+            pacman -Syu --noconfirm --noprogressbar --needed \
+              hyprland cage sway niri bubblewrap foot ttf-dejavu python gcc git which openssh >/dev/null
+            pacman -Q hyprland sway niri cage mesa
+            useradd -m tester
+            code=0
+            for suite in "" sway niri; do
+              setpriv --reuid tester --regid tester --clear-groups env HOME=/home/tester TMPDIR=/home/tester \
+                HEADLESS_JOBS=2 HEADLESS_TIMEOUT=120 /src/tests/headless/run.sh $suite || code=1
+            done
+            exit $code
+          '

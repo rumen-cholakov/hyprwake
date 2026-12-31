@@ -1,339 +1,166 @@
 # Roadmap
 
-Where hyprwake goes after 0.2.0, and why in this order. Reliability is the
-product: every item has to make a reboot come back more exactly, more often,
-or say more precisely why it did not.
+Where hyprwake goes next, and why. Reliability is the product: every item has
+to make a reboot come back more exactly, more often, or say more precisely why
+it did not.
+
+This was rewritten on 30 December 2026. Most of the old phases 1 to 4 is
+built, some of the rest turned out to be impossible or already there, and a
+second survey of related projects brought new ideas
+([FEATURE_SUGGESTIONS.md](FEATURE_SUGGESTIONS.md)).
 
 ## End goal: the desktop never loses your place
 
-hyprwake starts as "reopen my windows after a reboot". The end goal is
-larger: a person's working desktop becomes **durable, editable and
-portable**, like a document. It survives a reboot, a crash or a kernel
-update. It can be inspected and changed, and it moves between machines.
+A person's working desktop becomes **durable, editable and portable**, like a
+document. It survives a reboot, a crash or a kernel update. It can be read and
+changed, and it moves between machines.
 
-By 1.x, hyprwake should be:
+By 1.0, hyprwake should be:
 
-1. **The session layer for tiling Wayland compositors.** One core, with
-   backends for Hyprland first, then niri and sway.
-2. **The reference session store for `xdg-session-management`.** Apps that
-   speak the protocol restore their own window state. hyprwake keeps argv
-   relaunch for everything else, and owns the policy: when to restore, what,
-   and where.
-3. **A home for contexts.** A "context" is a named set of windows, terminals,
-   TUI sessions and browser profiles: "client X", "thesis", "on-call". You
-   can open, close, switch and template contexts, and take one from your
-   laptop to your desktop.
+1. **The session layer for tiling Wayland compositors.** One core, a backend
+   for each of Hyprland, sway and niri.
+2. **A home for contexts**: named sets of windows, terminals, sessions and
+   browser profiles that open, close, switch and travel as one thing.
+3. **A good neighbour of `xdg-session-management`.** Programs that speak the
+   protocol restore their own windows, and hyprwake does the rest.
 
-These principles do not change at any stage:
+These do not change:
 
 - never steal focus;
 - never destroy a good snapshot;
 - private by default;
-- every automatic action can be dry-run, explained and undone.
+- every automatic action can be dry-run, explained and undone;
+- Hyprland first. A feature lands there and is ported. Nothing is designed
+  for what all compositors have in common.
 
-**One core, several compositors; Hyprland first.** The long-run direction is
-a compositor-neutral core with one backend per compositor (Phase 4).
-Hyprland stays the first and reference backend. Depth on it is what makes
-restores exact, and a second backend should port something already
-dependable, so the backends come after Phase 1's exit criteria hold on
-Hyprland. The core is kept neutral from now on, though (see *Keep the core
-compositor-neutral* below), so that the split is a refactor rather than a
-rewrite. Nothing done for a future backend may cost Hyprland exactness in
-the meantime.
+## Where it stands
 
-## Where 0.2.0 stands
+Everything here is in 0.3.0.
+"Headless" means against the real compositor, in a sandbox nobody sees
+(`tests/headless`): 37 cases for Hyprland, 7 for sway and 7 for niri.
 
-Several items in the survey behind this roadmap
-([FEATURE_SUGGESTIONS.md](FEATURE_SUGGESTIONS.md), written against 0.1.3)
-shipped in 0.2.0. Behaviours marked opt-in are off by default until real
-reboots confirm them.
+| Area | What works | How it is known |
+|---|---|---|
+| Placement on Hyprland | Workspaces, floating windows, dwindle, master and scrolling layouts, groups, scratchpads, fullscreen, two monitors, hotplug | Headless on 0.56.2, in the virtual machine of the next row, and seven real reboots on one laptop |
+| Hyprland 0.57 | The same | Headless on 0.57.2, and in a virtual machine (`tests/vm`): reboots, four ways to log out, a crash of Hyprland, monitors that are exchanged, unplugged, rotated, scaled or alike |
+| sway and niri | Everything each of them can do | Headless on sway 1.12, and on niri 26.04 and 26.12. No real reboot |
+| Late and restarting windows | Placed when they come, also after the restore gave up on them | Headless |
+| Browsers | Profiles, web apps, several windows of one process, a clean end with `close --all` | Headless with Chromium 157 and Firefox 158, without a network |
+| Programs in terminals | claude, codex, opencode and herdr built in, 27 adapters, `resume-with` for programs that say it themselves | Each adapter against the real program in a sandbox, `ssh` with a real server |
+| Contexts | Open, close, switch, templates, git branches | Headless |
+| History | `--at`, `undo`, `diff`, a menu. A test holds a busy day under 1 MB | Headless |
+| Other machines | Encrypted export and import, `send` over ssh, a synced folder | Through a real ssh server, between two home directories on one machine |
+| Power cuts | What `save` said is saved is there | A virtual machine switched off right after it |
+| Packages | Arch, Debian, Fedora, Nix, manual pages, completions | Each was built with its tests and installed in a container of its distribution. GitHub runs the tests, on ARM too, and the headless suites for every pull request, and builds packages when they change. Nobody has used it on ARM yet |
 
-- **Tiling layouts.** Each save records every workspace's split tree, with a
-  confidence. `[restore] layout = "best-effort"` rebuilds the tree split by
-  split, for dwindle and master (opt-in).
-- **Window groups.** `[restore] groups = "regroup"` rebuilds tabbed groups in
-  their saved tab order (opt-in). Hyprland 0.56.2 cannot add a window to a
-  group by address: `window.move { into_group }` ignores it (measured). So
-  members are launched into a focused group through `group:auto_group`.
-- **Monitor topology.** Monitors are matched by identity, and
-  `[monitors] missing = "remap"` moves a missing monitor's workspaces to the
-  most similar attached one at restore time (opt-in).
-- **Providers.** Terminals, browsers, apps and external helpers are handled
-  through one model: match a window, capture its state, render its launch.
-  This is the seed of Phase 2's adapters.
-- **A versioned snapshot schema.** Snapshots are schema v2, older ones are
-  migrated on load, and a newer one is refused by name (docs/SCHEMA.md).
-- **Smaller pieces:**
-  - a tmux recipe (`{pid}`, `keep_flags`);
-  - TUIs run by an interpreter, recognised by their script's name;
-  - the restored session kept as `prerestore`;
-  - a watcher that notices resizes.
-- **Testing.** The suite has 364 tests, all against doubles. Nested Hyprland
-  sessions (agent-stack's harness) run real round trips, and the release
-  gate passes 10 of its 12 cases on one machine. The compatibility matrix
-  has no rows from real reboots yet.
+## What is next
 
-## Phase 1: placement you can trust (0.2.x–0.3)
+Nothing large is left that can be built and tested on one computer. Two small
+things are:
 
-*Goal: a restore that looks exactly like what you left, on any monitor
-setup, verified by machines and not only by one desktop.*
+- **A history browser** with a preview, if the menu (`pick --history`) proves
+  too little.
+- **niri's tabs**, once niri says which columns show them.
 
-- **Real hardware, then defaults.**
-  - Run release-gate cases 6 (monitor identity, which needs real EDIDs) and
-    7 (a real rotated or scaled panel).
-  - Fill `docs/COMPATIBILITY.md` from real reboots.
-  - Then make the opt-ins defaults one at a time: `missing = "remap"`,
-    `layout = "best-effort"`, `groups = "regroup"`.
-- **A test harness with a real compositor in CI.** Nested sessions run on
-  the development machine today, through agent-stack's harness, and
-  `bench/hyprwake-regress.sh` covers the round trips that found 0.2.0's
-  bugs. Next steps:
-  - run Hyprland headless in CI (Aquamarine's headless backend), spawn real
-    clients, and assert on `hyprctl clients` after save → kill → restore;
-  - put the regression nest in the nightly, so a behaviour change shows up
-    the next morning.
-- **Layouts and groups around windows hyprwake does not launch.** Both
-  rebuilds skip a workspace holding a window its program reopens on its own:
-  a browser's second window, an Electron app's. Such a window can still be
-  focused and put into a group with `window.move { into_group = <direction> }`,
-  checking afterwards that it joined. It can also be slotted into a rebuilt
-  tree with `window.swap`.
-- **`restore --layout-only`.** Rearrange the windows already open, without
-  launching anything. The sweep's matching and placement already do this for
-  the windows it adopts; this mode runs only that pass, over every window.
-- **Monitor hotplug and display profiles, driven by the watcher.** 0.2.0
-  places workspaces at restore time. On `monitoradded` and `monitorremoved`,
-  the watcher should re-apply that placement, and optionally pick a named
-  session for the attached set of monitors.
-- **Launch commands that hold up.**
-  - Fall back to `.desktop` files when `/proc` gives a useless argv.
-  - Handle Flatpak (`flatpak run <app-id>`), AppImage (`$APPIMAGE`, not the
-    temporary mount) and Nix wrappers.
-  - `doctor` flags windows it cannot relaunch.
-- **Shutdown and opt-out.**
-  - A final exact snapshot when the session stops, before any window
-    closes.
-  - A one-time "skip the next restore".
+One known gap has no good answer yet: Hyprland announces no resizes, so a tiled
+window resized seconds before a logout can come back in its old size. The case
+`last_change_before_a_logout` in `tests/vm` shows it, and is not in the default
+list because it fails.
 
-**Exit criteria:**
+### Needs real machines
 
-- The headless suite covers dwindle, master, floating, special workspaces
-  and two monitors.
-- Ten or more confirmed rows in the compatibility matrix, across at least
-  three terminals, two browsers and multi-monitor setups.
-- Remap, best-effort layouts and regrouping are defaults.
+None of this can be settled by a test on one computer:
 
-## Phase 2: everything inside the windows (0.4–0.5)
+- **Rows for [COMPATIBILITY.md](COMPATIBILITY.md).** It has one. The aim is
+  ten, with three terminals, two browsers and several monitors.
+- **Monitors as they are sold**: displays with wrong or missing serials,
+  docks, a rotated or scaled panel. The virtual machine imitates the
+  first.
+- **Two machines** for `send` and a synced folder, and `mosh` over a network that
+  comes and goes.
 
-*Goal: what the windows contain comes back, not just the windows.*
+### Needs a decision
 
-- **Providers become adapters.** 0.2.0's providers already match a window,
-  capture its state and render a launch. The special cases left outside them
-  (`[tui.resume]`, `[apps]` overrides) move in, so there is one model. An
-  adapter extracts state at save time from fds, a database, the environment
-  or a helper command.
-- **A community adapter registry.** Adapters are versioned TOML in a
-  separate repository, shipped as data and not code. This is how coverage
-  grows without the core growing. Seed it with:
-  - session managers: zellij, screen, a WezTerm mux, and the tmux recipe
-    made a default;
-  - ssh and mosh reconnect (opt-in);
-  - editors reopening their buffers through their own session files: nvim
-    (`Session.vim`, auto-session, persistence.nvim), helix, emacs
-    (desktop.el);
-  - Jupyter, VS Code workspaces, Zed, Obsidian vaults;
-  - more agent CLIs.
-- **Browser profiles beyond the first.** `--restore-last-session` restores
-  only the first profile a Chromium browser starts with (measured), and
-  `doctor` names the others. Restoring them without asking the user to
-  change a setting means starting the browser once per profile, or reopening
-  tabs from its session files.
-- **Confirm-before-run** for adapters with side effects, as zellij does.
-- **Hooks, a restore reason and a notification.**
-  - `pre_*` hooks can veto an automatic action.
-  - Every restore has a reason: `boot|crash|manual|update`.
-  - One desktop notification after a boot restore, such as "12 windows
-    back, 1 never appeared, workspace 3 not rebuilt: confidence 0.4", makes
-    a failure visible the moment it matters.
-- **Graceful close before shutdown** for apps that persist state on a clean
-  exit (browsers, editors). Snapshot first, then close.
+| Decision | What speaks for it | What is missing |
+|---|---|---|
+| `missing = "remap"` by default | Without it, a missing monitor's workspaces land where the compositor puts them | Reports from docked laptops |
+| `groups = "regroup"` by default | Needs no focus changes any more, and groups are part of the layout | Only headless tests so far |
+| The name | It works on three compositors, and "hypr" names one | A maintainer's taste |
+| Where to publish | The packaging is there for COPR, a Debian archive and nixpkgs | Accounts. The AUR takes no new users at the moment |
 
-**Exit criteria:**
+### Needs other projects
 
-- Adapters can be added without a release.
-- The top 30 applications in compatibility reports each have an adapter or
-  a documented reason why none can exist.
+- **The split tree from Hyprland itself.** hyprwake reads it back from where
+  the windows are. A read-only tree has been asked for
+  ([#13035](https://github.com/hyprwm/Hyprland/discussions/13035)) without an
+  answer from a maintainer. Hyprland does not accept issues, comments or pull
+  requests written by an AI, so asking is up to a person.
+- **`xdg-session-management` in Hyprland, sway and niri.** A third-party plugin
+  has it for Hyprland 0.57
+  ([hypr-xdg-session](https://github.com/bvobart/hypr-xdg-session), since
+  28 December 2026). A window the compositor has already put on its workspace is
+  recognised there and left alone, so the two should get along. Nobody has
+  tried it yet.
 
-## Phase 3: the session as a document (0.6–0.7)
+## 1.0 means
 
-*Goal: sessions are things you can read, edit, keep and reuse.*
+- The session schema and the adapter format are stable.
+- The [security model](SECURITY_MODEL.md) is reviewed by somebody else.
+- `remap` and `regroup` are decided.
+- Packages for Arch, Fedora, Nix and Debian are published.
+- The compatibility matrix has its ten rows.
 
-- **A stable schema.** v2 is versioned and migrated already. Declare it
-  stable and publish a JSON Schema, so other tools can read and write
-  sessions. Before it is frozen, compositor-specific placement (Hyprland's
-  split trees, groups, special workspaces) moves into a per-compositor
-  section beside the neutral record of windows, workspaces and monitors. A
-  session from one compositor can then be opened on another by dropping that
-  section.
-- **Contexts.**
-  - Sessions scoped to a set of workspaces.
-  - `hyprwake open|close|switch <context>`.
-  - Templates with variables (`{project}`, `{cwd}`), created from a live
-    workspace.
-  - Optional binding to a project directory or git branch, like
-    auto-session.
-- **History, time travel and undo.**
-  - Content-addressed snapshots: deduplicated and cheap, so the watcher can
-    keep every change.
-  - `hyprwake restore --at "yesterday 17:00"`.
-  - `hyprwake undo` reopens what was closed in the last few minutes. That
-    needs what the snapshots do not have yet: a record of what was *closed*,
-    not only what is open.
-  - Diffs between any two points in time.
-  - Retention policies.
-- **Tools around it.**
-  - `hyprwake edit` (open in `$EDITOR`, then validate)
-  - a picker (walker, fuzzel or rofi)
-  - a Waybar module
-  - a small TUI to browse history and contexts
-- **Encryption at rest** (age), required before anything in Phase 6.
+## After that
 
-**Exit criteria:**
+- **A direct link between machines** with
+  [tailcat](https://github.com/tailscale/tailcat), for those without ssh
+  between them. It was looked at and left out for now: `send` and a synced
+  folder cover the need, and some networks block it.
+- **A place to find adapters.** `hyprwake adapters add` takes them in safely.
+  An index is worth having once people write some.
 
-- A context saved on one machine opens on another with cwds remapped.
-- The history of a working day costs less than 1 MB.
+## Corrections to the old roadmap
 
-## Phase 4: beyond Hyprland, and into the compositor (0.8–0.9)
+Things it said that were wrong or are no longer true:
 
-*Goal: one core, several compositors, and the capabilities that IPC alone
-cannot give.*
-
-**When:** the backends start once Phase 1's exit criteria hold on Hyprland,
-so that what gets ported is already dependable. The upstream work below can
-start earlier. Hyprland remains the reference backend: a feature lands there
-first and is ported, never designed for the lowest common denominator.
-
-- **Upstream before plugins.** Propose the missing Hyprland dispatchers:
-  - add a window to a group by address;
-  - export and import the dwindle/master tree.
-
-  Fall back to a small Hyprland plugin only for what upstream declines. Each
-  of these removes a "What it cannot do" item from the README.
-- **Split the crate.**
-  - `hyprwake-core`: schema, adapters, matching, safety rails, history.
-  - One `Compositor` backend per compositor. The current `HyprctlClient`
-    trait is already that seam.
-- **Backends.** niri (its IPC exposes columns, which suits it well) and
-  sway / i3 (the layout tree is exposed, so exact tiling restore comes for
-  free there). River or others only if users ask.
-- **Naming.** Decide whether the multi-compositor project keeps the name,
-  with `hyprwake` as the Hyprland distribution of a more neutral core.
-
-**Exit criteria:**
-
-- The same session file restores on Hyprland and niri, with
-  compositor-specific placement dropped cleanly.
-- At least one upstream dispatcher has been merged.
-
-## Phase 5: the protocol era (1.0)
-
-*Goal: apps restore their own state; hyprwake supplies the policy and the
-memory.*
-
-`xdg-session-management` is in wayland-protocols' staging set (1.49 on the
-validation machine). Hyprland 0.56.2 does not implement it. A small step now
-is for `doctor` to report whether the compositor offers it.
-
-- **Help land `xdg-session-management` in Hyprland**, by contributing or
-  co-authoring the implementation.
-- **Become the session store behind it.** The compositor asks hyprwake for
-  stored toplevel state, and hyprwake decides what to restore, where, and
-  for which context.
-- **A hybrid restore.** Apps that support the protocol restore exactly:
-  geometry, and their own documents and tabs. Legacy apps keep argv relaunch
-  and exec-rule placement. A single report covers both. The provider model
-  was shaped to take a provider kind that asks the app to restore.
-- **1.0 means:**
-  - the schema is stable;
-  - the adapter API is stable;
-  - a documented security model covers what is stored, what is executed and
-    what is shared;
-  - packages for Arch/Omarchy, Fedora, Nix and Debian are in place.
-
-## Phase 6: continuity across machines (1.x and beyond)
-
-*The ambitious part.*
-
-- **Handoff.** `hyprwake handoff thesis --to desktop` closes the context
-  here and opens it there. The pieces it relies on:
-  - encrypted sync through a folder you already sync (Syncthing, git), or a
-    direct peer link;
-  - path remapping between home directories and mount points;
-  - per-machine monitor profiles;
-  - adapters that know how to move state, such as pushing a git branch or
-    reattaching a remote tmux session.
-- **Crash continuity.** After a compositor crash, restore within seconds
-  from the watcher's last state, without a re-login. A `crash` restore
-  reason triggers more aggressive matching of windows that survived.
-- **Shared context templates.** A team publishes "the on-call layout" or
-  "the repo dev layout" as a template anyone can open, built from Phase 3
-  templates and Phase 2 adapters.
-- **Measured fidelity.** `hyprwake verify` scores how closely a restore
-  matched the snapshot (windows, placement, adapters). That score drives the
-  compatibility matrix automatically, through opt-in sanitised reports built
-  on `support-bundle`.
-
-## Cross-cutting work that runs through every phase
-
-- **Keep up with Hyprland.** Track its IPC and config changes: the Lua
-  config manager arrived in 0.55, and 0.56.2 is the validation machine's.
-  Test against Hyprland git in a non-blocking CI job.
-- **Keep the core compositor-neutral.** This applies from now on, not only in
-  Phase 4, so that the crate split is a refactor:
-  - Compositor access goes through one trait: `HyprctlClient` today,
-    `Compositor` after the split. The Lua dispatch strings (`hl.dsp.*`) are
-    still built in `plan.rs`, `restore.rs` and `layout.rs`. They move behind
-    the trait as those modules are touched, and new code adds none outside
-    it.
-  - Matching, providers, safety rails and history work on neutral types
-    (windows, workspaces, monitors), never on Hyprland's JSON.
-  - Hyprland-only capabilities (dwindle and master trees, groups, special
-    workspaces) are optional features a backend declares. On a compositor
-    without one, the restore degrades and the report says why, the way an
-    unconfident layout already falls back to reading order.
-- **Safety and privacy.** Every new kind of state has to say:
-  - where it is stored;
-  - whether it can be executed;
-  - whether it can leave the machine.
-
-  `support-bundle` stays limited to diagnostic data by design.
-- **Community.** Compatibility reports, an adapter registry with its own
-  reviewers, and good-first-issue adapters. The bus factor is the biggest
-  risk to this roadmap; adapters as data are the main way to lower it.
+- *"Hyprland cannot add a window to a group by address."* The dispatcher
+  cannot. Hyprland's Lua can since 0.56.0 (`group:add`), and that is what
+  rebuilds groups now.
+- *"The headless suite cannot run in CI without a GPU."* It can: the kernel's
+  `vgem` device is enough for Mesa to draw in software.
+- *"Become the session store behind the protocol."* The compositor is the
+  store. Nothing in the protocol lets another program be it.
+- *"Restore every browser profile with one launch."* The browser follows
+  `--restore-last-session` for one profile only, so each is started for
+  itself.
+- *"Compositor-specific placement moves into its own section of the schema."*
+  It was not needed. Sessions carry over between the three as they are, and
+  what one of them cannot do is left out. The session names its compositor.
+- *"Split the crate."* Not needed either: the seam is a trait
+  (`src/compositor`), and nobody has asked for the core as a library.
 
 ## Not planned
 
 - **Memory images** (CRIU and the like). Programs restore their own state
-  better than a process image can, and survive upgrades that an image does
-  not.
-- **Scrollback capture.** hyprwake does not own the terminal, so this would
-  mean scraping each terminal separately. tmux and zellij users get it from
-  their session manager.
-- **Diff-based placement after each launch.** hyprwake's exec-rule placement
-  replaced it on purpose.
-- **Restoring every process.** Even tmux documents that mode as dangerous;
-  the allowlist model stays.
+  better than a process image can, and survive upgrades an image does not.
+- **Scrollback.** hyprwake does not own the terminal. tmux and zellij users
+  get it from their session manager.
+- **Restoring every process.** Even tmux documents that mode as dangerous.
+  What to run again is a list, and it stays one.
+- **Launch rewrite rules** (`~match->replacement`). `[apps]`, `[providers]` and
+  `[paths]` cover the cases that came up.
+- **Reports that send themselves.** `verify` scores a restore and
+  `support-bundle` writes a file. Sending either is up to you.
+- **A compositor plugin** for what IPC cannot do. It breaks with every
+  release, and reading the layout from geometry works.
 
-## Decisions ahead
+## Work that never ends
 
-| When | Decision |
-|---|---|
-| Phase 1 | When each opt-in becomes a default, and on what evidence |
-| Phase 2 | Adapter format: declarative TOML only, or also sandboxed scripts? |
-| Phase 3 | History storage: plain files with dedup, or an embedded store (SQLite)? |
-| Phase 4 | Which backend comes second (niri or sway); the name; the crate split; plugin vs upstream-only for Hyprland gaps |
-| Phase 5 | How deep to go into the Hyprland protocol implementation |
-| Phase 6 | Sync transport: bring-your-own folder, or a built-in peer link |
-
-See [FEATURE_SUGGESTIONS.md](FEATURE_SUGGESTIONS.md) for the survey of
-related projects behind Phases 1–3.
+- **Keep up with the compositors.** 0.57 changed enough to break saving. The
+  headless suites run against whatever version they are given, so a new one
+  is tested by naming it (`tests/headless/run.sh`).
+- **Say what new state is stored, whether it can be executed, and whether it
+  can leave the machine**, in the [security model](SECURITY_MODEL.md), before
+  it is added.
+- **Spread the knowledge.** One maintainer is the biggest risk here. Adapters
+  are data so that others can write them.

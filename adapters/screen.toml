@@ -1,0 +1,35 @@
+# Comes back attached to the session the terminal was on, or, where a reboot
+# ended it, in a new one of that name. The name is the one on the command
+# line. A terminal without one takes the first detached session there is, or
+# starts one. A session started for one command (`screen htop`) runs it again.
+# `-x` rather than `-d`, so that two terminals on one session both keep it.
+# screen goes by how a name begins: `work` can end up on `work2`, if that is
+# there and `work` is not.
+# Tested with screen 5.0.3.
+[adapter]
+name = "screen"
+version = 1
+description = "Reattach each terminal to its screen session, creating it if it is gone"
+
+[tui]
+programs = ["screen"]
+
+[tui.resume.screen]
+id_kind = "args"
+id_command = ["xargs", "-0", "-a", "/proc/{pid}/cmdline", "sh", "-c", '''
+rc=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -*S) name=$2; break ;;
+    -*[rRxdD]) case ${2:--} in -*) ;; *) name=${2#"${2%%[!0-9]*}."}; break ;; esac ;;
+    -c) rc=$2; shift ;;
+    -[ehpstT] | -Logfile) shift ;;
+    -*) ;;
+    *) exit ;;
+  esac
+  shift
+done
+[ -z "$rc" ] || printf '%s\0' -c "$rc"
+if [ -n "$name" ]; then printf '%s\0' -x -R "$name"; else printf '%s\0' -RR; fi''']
+keep_flags = []
+args = ["{id}"]

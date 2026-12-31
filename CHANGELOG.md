@@ -1,5 +1,164 @@
 # Changelog
 
+## 0.3.0
+
+### Fixed
+
+- **A session refused as too old is no longer lost.** The boot restore
+  refused it without a word, and the watcher then saved the new, nearly empty
+  desktop over it. It is now kept as `previous`, the refusal is logged and
+  shown as a notification, and `hyprwake restore previous` opens it.
+- **The first save of a login no longer destroys what the last login left.**
+  That is set aside as `previous` first. A boot restore that runs after the
+  watcher's first save uses it.
+- **A helper that closed its output and kept running froze the watcher.** The
+  wait for id commands and external providers had no limit at that point. All
+  helpers now share one time limit, and are stopped with everything they
+  started.
+- **Nothing is saved while a restore runs**, and two restores cannot run at
+  once. Before, the watcher could record a half-restored desktop.
+- **A session name could be a path.** `hyprwake delete ../../x` left the
+  sessions directory. Names are now checked by every command.
+- **Settings that do not exist are named** instead of being ignored.
+- Sessions, history and the log can be read only by you, and a power cut
+  during a write leaves the old file in place.
+- **Hyprland 0.57**: saving failed wherever a special or named workspace
+  existed, and no tiling could be put back.
+- **Floating windows on a second monitor** came back off the screen when their
+  workspace was not there yet. Their place is now counted from the corner of
+  their monitor, and checked once every workspace is where it belongs.
+- **A reboot right after login no longer loses the session.** The last save of
+  a login replaced what the one before had left, with the few windows that
+  were still open. What a restore put back is now also saved at once.
+- **opencode 2.x comes back on its session.** It keeps them in a new table, and
+  calls itself `opencode.exe` when installed with npm or mise.
+- **codex no longer comes back in a thread it started for itself.**
+- `strip_flags` and `keep_flags` also match `--flag=value`, and Python and Node
+  programs started by their own name are reopened by that name.
+- **A closed scratchpad no longer opens at login** because Hyprland 0.57 still
+  counted it as focused, and fullscreen windows stay fullscreen there.
+- **Two monitors with the same serial** are told apart by their ports.
+- **What `save` said is saved survives a power cut** right after it.
+- A window opening while a group is rebuilt no longer ends up in it.
+- **`close --all` no longer costs Chromium browsers their windows.** Closed one
+  by one, all but the last were forgotten. They are now ended as a whole.
+- **Chromium itself comes back in place.** It was started without its launcher,
+  and its windows then had another class.
+- **A viewer opened on a file by its name alone** (`zathura paper.pdf`) finds the
+  file again.
+- **Late and restarted windows are recognised on Hyprland 0.57**, where a new
+  window can have the address of one that just closed. The watcher took it for the
+  old one and left it where it was. A late window that opens its workspace now also
+  has that workspace put on its monitor.
+- **A floating window stayed on the wrong monitor** with `hotplug = true` on Hyprland
+  0.56, which gives a returning monitor its workspaces back but not such windows.
+- **Several windows of one browser** go to their own workspaces more reliably. They
+  appear before they have their page's title, and hyprwake guessed which was which.
+  It now waits up to two seconds for the title, which counts for more than the
+  workspace the browser happened to open them on.
+- **No window is lost at login on uwsm.** Until the program behind `uwsm-app` runs,
+  every `uwsm-app` restarts it, and systemd refuses after five times. A restore
+  starts many at once, so one could fail to open. It is now started first.
+- **A watcher that was restarted saves what changed while it was away**, not only
+  after the next change or five minutes.
+- The history keeps what makes a session a context or a template.
+
+### New
+
+- **Sway and niri.** Sessions are saved and restored under sway 1.12, with
+  splits, tabs, floating windows and the scratchpad, and under niri 26.04
+  and 26.12, with columns, their widths and heights, floating and fullscreen windows and
+  the order of workspaces. Everything else works the same. niri opens a window
+  in front of you before it can be moved to its place, and does not say which
+  columns show tabs, so those come back stacked.
+- **`restore --layout-only`** puts the windows already open back where they
+  were and launches nothing.
+- **Workspaces are tiled in one step.** Windows are launched together and,
+  once a workspace's are all there, put back in place within milliseconds.
+  Focus does not move, and it does not matter which one opens first or
+  whether a program reopened it itself. If a window never comes, the others
+  are arranged without it, and the result is checked.
+- **More layouts**: scrolling columns with their widths, scratchpads,
+  workspaces with another layout than the default one, several masters on any
+  side, and workspaces where a window was fullscreen.
+- **Groups are a tile like any other**, keep the tab that was in front, and no
+  longer depend on `group:auto_group`. This needs Hyprland 0.56 (still opt-in).
+- **Launched windows are known for certain.** Each carries a mark until it is
+  recognised, so two terminals on one workspace can no longer be mixed up.
+- **History.** Every changed desktop is kept for 14 days: `hyprwake history`,
+  `restore --at "yesterday 17:00"`, `diff --at … --with …`, and `hyprwake undo`
+  for what you just closed. A test holds a busy day to under 1 MB.
+- **Contexts.** `save NAME --workspace 3`, then `open`, `close` and `switch`.
+  `--project DIR` makes one a template for other directories.
+- **Monitor hotplug** (opt-in: `[monitors] hotplug`). Workspaces return to
+  where they last were with the same monitors, or follow a session chosen
+  with `[[monitors.profiles]]`.
+- **A last snapshot as the session stops**, `restore --skip-next`, and
+  `close --all` to end programs cleanly before a shutdown. Run
+  `hyprwake install` again to update the watcher unit.
+- **Launch commands that hold up.** Flatpak, AppImage and Nix wrappers are
+  recognised, and `.desktop` files used when `/proc` says nothing useful.
+  `doctor` names windows whose program cannot be found again.
+- **Adapters**: support for more programs as small TOML files. 27 come with
+  hyprwake, all off until enabled: tmux, zellij, screen, shpool, abduco, dtach,
+  ssh, mosh, nvim (four ways), vim, kakoune, micro, emacsclient, yazi, lf,
+  ranger, and the agents aider, copilot, crush, gemini, goose, grok, kimi,
+  oh-my-pi, pi and qwen. Your own go in `~/.config/hyprwake/adapters/`.
+- **`hyprwake adapters add FILE`** takes in an adapter somebody else wrote. It
+  shows every command it would run and asks. It stays off until enabled, and is
+  not used if the file changes later.
+- **Resume rules can do more**: `id_kind` for ids that are paths, text or
+  several arguments, and `program` to start another program than the one that
+  was running.
+- **What became of each window**: `restore --json` and `open --json` say so, and
+  the exit code is 3 when something did not come back.
+- **Late windows find their place.** One that comes after a restore gave up on
+  it is put there by the watcher. So are the windows of a program that restarts
+  itself, as browsers do to update (`[restore] follow_restarts`).
+- **After Hyprland crashes**, a notification says how to bring the session back, or
+  with `[restore] after_crash = true` it comes back by itself.
+- **A fourth restore within five minutes is left to you**, in case something in
+  the session is ending it.
+- **Sessions on other machines.** `hyprwake export` writes a session encrypted
+  with age, to post-quantum keys. `import` moves its paths to this home
+  directory, shows the commands it would run and asks before storing it.
+  `send HOST` does it over ssh, and several machines can share a synced
+  folder. `hyprwake key` prints your public key. Building now needs Rust 1.89.
+- **Asking first.** `[tui] confirm` lists programs to ask about before running
+  them again.
+- **`restore --only WHAT`** reopens one program or workspace of a session.
+- **`switch -`** goes back to the context before, `open --branch NAME` opens a
+  template in that branch's git worktree, and `[contexts] keep` names windows
+  that stay open.
+- **A context is not closed while something runs** in one of its terminals that
+  would not come back. `--force` closes it.
+- **Web apps come back as themselves**, after their browser.
+- **`hyprwake resume-with -- COMMAND`** lets a program in a terminal say how to
+  reopen it.
+- **Programs without a window**, such as a chat in the tray, are saved and
+  started again when named in `[launch] background`.
+- **`pick --history`** goes back to a desktop chosen from a menu.
+- `import` says which directories and files are not on this machine.
+- **Manual pages**, and packaging for Debian, Fedora and Nix beside Arch's. A
+  [security model](docs/SECURITY_MODEL.md).
+- **Hooks** around saves and restores, a reason for every restore, and a
+  notification after an unattended one.
+- **`hyprwake verify`** scores how closely the desktop matches a session.
+- `pick`, `edit`, `status --json` and `--waybar`, `list --json`, and shell
+  completions. A [JSON Schema](docs/session.schema.json) for sessions.
+- `doctor` says whether the compositor offers `xdg-session-management`.
+
+### Changed
+
+- **Tiling layouts are rebuilt by default.** `[restore] layout` is now
+  `"best-effort"`. In seven real reboots with it on, all 60 windows
+  hyprwake launched came back. Set `"reading-order"` to keep the old way,
+  which can swap two windows: Hyprland opens one on the side the mouse is on.
+- **The watcher sleeps when nothing happens.** It used to wake twice a second.
+- **Hyprland is asked over its socket**, not by starting `hyprctl` each time.
+- Late windows are looked for every 100 ms, not every second.
+- `restore --dry-run` shows each dispatch only with `-v`.
+
 ## 0.2.0
 
 ### Security

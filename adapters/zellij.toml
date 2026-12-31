@@ -1,0 +1,38 @@
+# The session a terminal is on is the socket its client is connected to, which
+# also covers the names zellij makes up. Up to 0.45 the socket has the name of
+# the session. Since 0.46 it can have an id instead, and zellij's index knows
+# the name (read with sqlite3). `attach --create` joins the session, brings a
+# dead one back from zellij's own copy, or makes it. Commands in one brought
+# back wait for Enter. A terminal that only watches a session is left alone.
+# Not covered: a ZELLIJ_SOCKET_DIR of your own with 0.46.
+# Tested with zellij 0.45.1 and 0.46.1.
+[adapter]
+name = "zellij"
+version = 1
+description = "Reattach each terminal to its zellij session, resurrecting it if it is gone"
+
+[tui]
+programs = ["zellij"]
+
+[tui.resume.zellij]
+id_kind = "text"
+id_command = ["sh", "-c", '''
+tr '\0' '\n' < "/proc/$1/cmdline" | grep -qx watch && exit
+name=$(ss -xpnH | awk -v p="pid=$1," '
+  { sub(/^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +/, "") }
+  match($0, / [0-9]+ +\* +[0-9]+ /) {
+    split(substr($0, RSTART, RLENGTH), inode, /[ *]+/)
+    at[inode[2]] = substr($0, 1, RSTART - 1)
+    if (index($0, p)) peer[inode[3]] = 1
+  }
+  END { for (i in peer) if (at[i] ~ /\/contract_version_[0-9]+\//) print at[i] }
+' | sed -n '1s|.*/||p')
+[ -n "$name" ] || exit
+index=${XDG_CACHE_HOME:-$HOME/.cache}/zellij/contract_version_1/session_index.sqlite
+if [ -f "$index" ]; then
+  sqlite3 -separator / "file:$index?mode=ro" 'SELECT id, name FROM sessions' 2>/dev/null |
+    awk -F/ -v id="$name" '$1 == id { print $2; found = 1; exit } END { exit !found }' && exit
+fi
+echo "$name"''', "sh", "{pid}"]
+keep_flags = ["--config", "-c", "--config-dir", "--data-dir"]
+args = ["attach", "--create", "{id}"]

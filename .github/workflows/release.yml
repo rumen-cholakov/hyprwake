@@ -19,8 +19,13 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      # Started by hand, the workflow runs on a branch: the tag is the input.
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -33,8 +38,12 @@ jobs:
       - name: Assemble the binary archive
         id: archive
         run: |
-          tag="${GITHUB_REF_NAME:-${{ inputs.tag }}}"
+          tag=$TAG
           version="${tag#v}"
+          grep -qx "version = \"$version\"" Cargo.toml || {
+            echo "$tag is not the version in Cargo.toml" >&2
+            exit 1
+          }
           stage="hyprwake-${version}-x86_64-linux"
           mkdir -p "$stage"
           install -m755 target/release/hyprwake "$stage/"
@@ -83,6 +92,8 @@ jobs:
             found && /^## / { exit }
             found { print }
           ' CHANGELOG.md > changes.md
+          # Its links are relative to the repository, and a release page is not in it.
+          sed -Ei "s#\]\((docs/|README|tests/)#](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/\1#g" changes.md
 
           if [ ! -s changes.md ]; then
             echo "no CHANGELOG section for $version" >&2
@@ -126,8 +137,9 @@ jobs:
           echo "----- release notes -----"
           cat notes.md
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ env.TAG }}
           body_path: notes.md
           generate_release_notes: true
           files: |

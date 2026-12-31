@@ -1,23 +1,23 @@
 //! Turning the live desktop into a [`Session`].
 
 use crate::browsers;
-use crate::config::LayoutMode;
-use crate::config::{Config, TerminalConfig};
+use crate::compositor::{Compositor, CompositorError, Output, Window};
+use crate::config::{Config, IdKind, LayoutMode, TerminalConfig};
 use crate::external::{self, ExternalConfig};
-use crate::hyprctl::{HyprClient, HyprctlClient, HyprctlError};
-use crate::layout::{self, LayoutOptions, Rect};
+use crate::layout::Tiling;
 use crate::process::ProcessInfoProvider;
 use crate::provider::{CommandConfig, ProviderSet, ProviderSpec, Resolution};
 use crate::session::{
     self, BrowserProfile, Identity, LaunchInfo, Monitor, Session, SessionClient, Workspace,
 };
+use crate::workspace::WorkspaceRef;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
-    #[error("hyprctl error: {0}")]
-    Hyprctl(#[from] HyprctlError),
+    #[error("{0}")]
+    Compositor(#[from] CompositorError),
 }
 
 /// Arguments that name a per-run temporary file. Replaying them would point
@@ -30,18 +30,31 @@ const PROCESS_SEARCH_DEPTH: usize = 5;
 /// A session lookup runs on every save; it must not stall one.
 const ID_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Hyprland 0.57 goes on listing a scratchpad window as the focused one after
+/// the scratchpad is closed. Focusing it at the restore would open that.
+fn hidden_have_no_focus(windows: &mut [Window], monitors: &[Output]) {
+    let shown: Vec<&WorkspaceRef> = monitors.iter().filter_map(|m| m.special.as_ref()).collect();
+    if shown.is_empty() {
+        return;
+    }
+    for window in windows.iter_mut().filter(|w| w.workspace.is_special()) {
+        if !shown.iter().any(|s| s.same(&window.workspace)) {
+            window.focus_history_id = -1;
+        }
+    }
+}
+
 pub fn capture_session(
     name: &str,
-    hyprctl: &dyn HyprctlClient,
+    desktop: &dyn Compositor,
     process: &dyn ProcessInfoProvider,
     config: &Config,
 ) -> Result<Session, CaptureError> {
-    let raw_clients = hyprctl.get_clients()?;
-    let layout = (config.restore.layout != LayoutMode::Off).then(|| LayoutOptions::read(hyprctl));
-    let raw_monitors = hyprctl.get_monitors().unwrap_or_default();
-    let version = hyprctl
-        .get_hyprland_version()
-        .unwrap_or_else(|_| "unknown".to_string());
+    let mut raw_clients = desktop.windows()?;
+    let layout = (config.restore.layout != LayoutMode::Off).then(|| desktop.tiling());
+    let raw_monitors = desktop.outputs().unwrap_or_default();
+    hidden_have_no_focus(&mut raw_clients, &raw_monitors);
+    let version = desktop.version().unwrap_or_else(|_| "unknown".to_string());
 
     let monitor_names: HashMap<i32, String> = raw_monitors
         .iter()
@@ -53,6 +66,8 @@ pub fn capture_session(
         crate::logging::log(format!("providers: {problem}"));
     }
 
+    let pids: Vec<i32> = raw_clients.iter().map(|c| c.pid).collect();
+    let background = crate::background::without_a_window(&config.launch.background, &pids, process);
     let browser_profiles = collect_browser_profiles(&raw_clients, &providers);
     // Classes whose windows the browser itself will reopen, one per profile.
     let profile_driven: HashSet<&str> = browser_profiles.iter().map(|p| p.class.as_str()).collect();
@@ -61,6 +76,7 @@ pub fn capture_session(
 
     let mut clients = Vec::new();
     let mut seen_pids = HashSet::new();
+    let mut seen_x11 = HashSet::new();
 
     for raw in &raw_clients {
         if !raw.is_restorable() || config.is_ignored(&raw.class) {
@@ -70,14 +86,28 @@ pub fn capture_session(
         let Some(Launch { argv, state }) = launch_argv(raw, process, config, &resolution) else {
             // No argv means the process vanished between the query and the
             // read, or it is not ours to relaunch.
+            if crate::packaging::draws_for_others(raw.pid, process) {
+                crate::logging::log(format!(
+                    "not saved: {} is an X11 program, and no .desktop file says how to start it",
+                    raw.class
+                ));
+            }
             continue;
         };
 
-        let first_of_process = seen_pids.insert(raw.pid);
+        let first_of_process = if crate::webapp::parse(&raw.class).is_some() {
+            // Its process is the browser's, which does not bring it back.
+            true
+        } else if crate::packaging::draws_for_others(raw.pid, process) {
+            seen_x11.insert(raw.class.clone())
+        } else {
+            seen_pids.insert(raw.pid)
+        };
         let spawn =
             first_of_process && resolution.spawn && !profile_driven.contains(raw.class.as_str());
 
         clients.push(SessionClient {
+            address: raw.address.clone(),
             class: raw.class.clone(),
             initial_class: raw.initial_class.clone(),
             title: raw.title.clone(),
@@ -98,6 +128,7 @@ pub fn capture_session(
                 .then(|| raw.grouped.iter().position(|a| a == &raw.address))
                 .flatten()
                 .map(|p| p as u32),
+            group_shown: group_ids.contains_key(&raw.address) && raw.visible,
             // Recorded so a support report can say what each window was;
             // matching does not use them. On real windows they are the same
             // for every window of a class, so they could not separate
@@ -138,91 +169,83 @@ pub fn capture_session(
     Ok(Session {
         schema_version: session::SCHEMA_VERSION,
         created_by: env!("CARGO_PKG_VERSION").to_string(),
+        instance: desktop.instance(),
+        scope: vec![],
+        project: None,
         loaded_from: None,
         name: name.to_string(),
         created_at: Utc::now(),
+        compositor: Some(session::Origin {
+            name: desktop.name().to_string(),
+            version: version.clone(),
+        }),
         hyprland_version: version,
-        workspaces: workspaces_of(&clients, layout.as_ref()),
+        workspaces: workspaces_of(&clients, &raw_clients, &raw_monitors, layout.as_ref()),
         monitors,
         clients,
         browser_profiles,
+        background,
     })
 }
 
 /// One entry per workspace the snapshot actually contains, in first-seen
 /// order.
 ///
-/// The monitor comes from the windows on it rather than from `hyprctl
-/// workspaces`, so a workspace with no windows produces no entry — there is
+/// The monitor comes from the windows on it rather than from
+/// the compositor's list, so a workspace with no windows produces no entry — there is
 /// nothing to restore onto it.
 ///
-/// With `layout`, each workspace also gets the split tree its tiled windows
-/// were in, the layout kind and how confident the inference was. A tree is
-/// recorded whatever the restore mode; whether it is replayed is restore's
-/// decision.
-fn workspaces_of(clients: &[SessionClient], layout: Option<&LayoutOptions>) -> Vec<Workspace> {
+/// With `layout`, each workspace also gets how its windows were tiled, the
+/// layout kind and how confident the reading was. It is recorded whatever
+/// the restore mode; whether it is rebuilt is restore's decision.
+fn workspaces_of(
+    clients: &[SessionClient],
+    live: &[Window],
+    monitors: &[Output],
+    tiling: Option<&Tiling>,
+) -> Vec<Workspace> {
     let mut seen: Vec<Workspace> = Vec::new();
     for client in clients {
-        if seen
-            .iter()
-            .any(|w| w.workspace.selector() == client.workspace.selector())
-        {
+        if seen.iter().any(|w| w.workspace.same(&client.workspace)) {
             continue;
         }
         seen.push(Workspace {
             workspace: client.workspace.clone(),
             monitor: client.monitor.clone(),
             layout: None,
+            columns: vec![],
             layout_kind: None,
             layout_confidence: None,
         });
     }
-    if let Some(opts) = layout {
-        for ws in &mut seen {
-            infer_workspace(ws, clients, opts);
+    let Some(tiling) = tiling else {
+        return seen;
+    };
+    for ws in &mut seen {
+        let here: Vec<(usize, &Window)> = clients
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.workspace.same(&ws.workspace))
+            .filter_map(|(i, c)| Some((i, live.iter().find(|w| w.address == c.address)?)))
+            .collect();
+        let monitor = monitors.iter().find(|m| m.name == ws.monitor);
+        let Some(reading) = tiling.read(&ws.workspace, &here, monitor) else {
+            continue;
+        };
+        if !reading.notes.is_empty() {
+            crate::logging::log(format!(
+                "layout: workspace {} at confidence {:.2}: {}",
+                ws.workspace.selector(),
+                reading.confidence,
+                reading.notes.join("; ")
+            ));
         }
+        ws.layout = reading.tree;
+        ws.columns = reading.columns;
+        ws.layout_kind = reading.kind;
+        ws.layout_confidence = Some(reading.confidence);
     }
     seen
-}
-
-fn infer_workspace(ws: &mut Workspace, clients: &[SessionClient], opts: &LayoutOptions) {
-    let tiled: Vec<(usize, &SessionClient)> = clients
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.workspace.same(&ws.workspace) && !c.floating)
-        .collect();
-    if tiled.is_empty() {
-        return;
-    }
-    ws.layout_kind = opts.kind();
-    // A fullscreen window covers its tile, and a group shows one member's
-    // rectangle for all of them: neither says where it sits in the tree.
-    if tiled
-        .iter()
-        .any(|(_, c)| c.fullscreen > 0 || c.group.is_some())
-    {
-        ws.layout_confidence = Some(0.0);
-        return;
-    }
-    let rects: Vec<(usize, Rect)> = tiled
-        .iter()
-        .map(|(i, c)| (*i, Rect::new(c.at, c.size)))
-        .collect();
-    match layout::infer(&rects, opts) {
-        Some(inferred) => {
-            if !inferred.notes.is_empty() {
-                crate::logging::log(format!(
-                    "layout: workspace {} at confidence {:.2}: {}",
-                    ws.workspace.selector(),
-                    inferred.confidence,
-                    inferred.notes.join("; ")
-                ));
-            }
-            ws.layout = Some(inferred.tree);
-            ws.layout_confidence = Some(inferred.confidence);
-        }
-        None => ws.layout_confidence = Some(0.0),
-    }
 }
 
 /// Assign a stable index to each window group, keyed by window address.
@@ -231,7 +254,7 @@ fn infer_workspace(ws: &mut Workspace, clients: &[SessionClient], opts: &LayoutO
 /// identifies the group. The indices are per-snapshot; they exist so members
 /// can be recognised as belonging together, not to be matched across
 /// sessions.
-fn group_indices(clients: &[HyprClient]) -> HashMap<String, u32> {
+fn group_indices(clients: &[Window]) -> HashMap<String, u32> {
     let mut keys: Vec<String> = Vec::new();
     let mut out = HashMap::new();
     for client in clients {
@@ -255,15 +278,26 @@ fn group_indices(clients: &[HyprClient]) -> HashMap<String, u32> {
     out
 }
 
-/// The argv that recreates this window's process, or `None` when there is
-/// nothing usable to replay.
-pub fn relaunch_argv(
-    client: &HyprClient,
-    process: &dyn ProcessInfoProvider,
-    config: &Config,
-) -> Option<Vec<String>> {
-    let providers = ProviderSet::from_config(config);
-    launch_argv(client, process, config, &providers.resolve(&client.class)).map(|l| l.argv)
+/// What each window would be launched with, for looking rather than saving.
+pub struct Launches<'a> {
+    config: &'a Config,
+    providers: ProviderSet,
+}
+
+impl<'a> Launches<'a> {
+    pub fn new(config: &'a Config) -> Self {
+        Self {
+            config,
+            providers: ProviderSet::from_config(config),
+        }
+    }
+
+    pub fn argv(&self, client: &Window, process: &dyn ProcessInfoProvider) -> Option<Vec<String>> {
+        let resolution = self.providers.resolve(&client.class);
+        launch_argv(client, process, self.config, &resolution)
+            .map(|l| l.argv)
+            .filter(|argv| !argv.is_empty())
+    }
 }
 
 /// What capture records about how to bring a window back.
@@ -276,16 +310,33 @@ struct Launch {
 /// Dispatch on the mechanism the class resolved to. Adding a provider kind
 /// makes this `match` refuse to compile until the kind is handled.
 fn launch_argv(
-    client: &HyprClient,
+    client: &Window,
     process: &dyn ProcessInfoProvider,
     config: &Config,
     resolution: &Resolution<'_>,
 ) -> Option<Launch> {
     let plain = |argv| Launch { argv, state: None };
+    if let (Some(app), crate::provider::Match::Generic) =
+        (crate::webapp::parse(&client.class), &resolution.matched)
+    {
+        let browser = process.cmdline(client.pid).map(split_blob_cmdline);
+        let browser = crate::packaging::runnable(browser, client.pid, &client.class, process)?;
+        let browser = crate::packaging::by_launcher(browser, client.pid, process);
+        return Some(plain(app.command(browser, &process.desktop_commands())));
+    }
     match resolution.spec {
         ProviderSpec::Terminal(term) => terminal_argv(client, process, config, term).map(plain),
         ProviderSpec::Chromium(_) | ProviderSpec::Firefox(_) | ProviderSpec::Command(_) => {
-            replayed_argv(client, process, &resolution.command()).map(plain)
+            let command = resolution.command();
+            let argv = replayed_argv(client, process, &command)?;
+            // Other programs a browser started have its launcher in their
+            // environment too.
+            let own = crate::browsers::is_chromium(&client.class, resolution.spec);
+            Some(plain(if own && command.binary.is_none() {
+                crate::packaging::by_launcher(argv, client.pid, process)
+            } else {
+                argv
+            }))
         }
         ProviderSpec::External(external) => {
             external_launch(client, process, resolution.key, external)
@@ -297,7 +348,7 @@ fn launch_argv(
 /// window is still saved: with its own argv replayed, as if no provider
 /// claimed it, and the reason in the log.
 fn external_launch(
-    client: &HyprClient,
+    client: &Window,
     process: &dyn ProcessInfoProvider,
     key: &str,
     config: &ExternalConfig,
@@ -337,13 +388,23 @@ fn external_launch(
 /// was open, resumed where the program knows how, or else at its shell's
 /// directory.
 fn terminal_argv(
-    client: &HyprClient,
+    client: &Window,
     process: &dyn ProcessInfoProvider,
     config: &Config,
     term: &TerminalConfig,
 ) -> Option<Vec<String>> {
     let home = home_dir();
 
+    if let Some(said) = process.declared(client.pid) {
+        let name = std::path::Path::new(&said.argv[0]).file_name();
+        let asks = |p: &String| name.is_some_and(|n| n == p.as_str());
+        let argv = if config.tui.confirm.iter().any(asks) {
+            crate::confirm::asking(said.argv)
+        } else {
+            said.argv
+        };
+        return Some(term.build_argv(&said.cwd, Some(&argv)));
+    }
     if let Some(tui) =
         process.find_descendant(client.pid, &config.tui_programs(), PROCESS_SEARCH_DEPTH)
     {
@@ -352,25 +413,43 @@ fn terminal_argv(
             .or_else(|| process.comm(tui).map(|c| vec![c]))?;
         // A script an interpreter runs is relaunched by its own name, not by
         // the interpreter and a path into its install, which an upgrade moves
-        // (mise keeps one directory per version).
-        if process.comm(tui).as_deref() != process.program(tui).as_deref() {
-            if let (Some(name), Some((_, rest))) =
-                (process.program(tui), crate::process::script_name(&argv))
-            {
+        // (mise keeps one directory per version). Started through its `#!`
+        // line the kernel already calls it by that name, and only its command
+        // line has the interpreter first.
+        if let (Some(name), Some((script, rest))) =
+            (process.program(tui), crate::process::script_name(&argv))
+        {
+            let file = std::path::Path::new(&argv[0]).file_name();
+            if script == name && file.is_none_or(|f| f != name.as_str()) {
                 argv = std::iter::once(name)
                     .chain(argv.into_iter().skip(rest))
                     .collect();
             }
         }
-        let mut argv: Vec<String> = argv
+        let argv: Vec<String> = argv
             .into_iter()
             .filter(|a| !VOLATILE_ARG_PREFIXES.iter().any(|p| a.starts_with(p)))
             .collect();
         let cwd = process
             .cwd(tui)
             .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| home.clone());
+        if let Some(mut argv) = with_resume_args(argv, tui, &cwd, process, config) {
+            if process
+                .program(tui)
+                .is_some_and(|p| config.tui.confirm.contains(&p))
+            {
+                argv = crate::confirm::asking(argv);
+            }
+            return Some(term.build_argv(&cwd, Some(&argv)));
+        }
+    }
+    // One restored before and not answered yet is still that terminal.
+    if let Some((asking, argv)) = crate::confirm::waiting(client.pid, process) {
+        let cwd = process
+            .cwd(asking)
+            .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or(home);
-        argv = with_resume_args(argv, tui, &cwd, process, config);
         return Some(term.build_argv(&cwd, Some(&argv)));
     }
 
@@ -385,16 +464,36 @@ fn terminal_argv(
 
 /// The window's own argv, replayed, with the provider's overrides applied.
 fn replayed_argv(
-    client: &HyprClient,
+    client: &Window,
     process: &dyn ProcessInfoProvider,
     command: &CommandConfig,
 ) -> Option<Vec<String>> {
-    let mut argv = split_blob_cmdline(process.cmdline(client.pid)?);
+    let own = process.cmdline(client.pid).map(split_blob_cmdline);
+    let mut argv = crate::packaging::runnable(own, client.pid, &client.class, process)?;
     apply_overrides(&mut argv, command);
     if argv.is_empty() {
         return None;
     }
+    let cwd = || process.cwd(client.pid);
+    name_files_in_full(&mut argv, cwd);
     Some(argv)
+}
+
+/// `zathura paper.pdf` works only where it was typed, and a window is not
+/// reopened there. Only what looks like a file and is one: a program's
+/// subcommand can be called what a directory is.
+fn name_files_in_full(argv: &mut [String], cwd: impl Fn() -> Option<std::path::PathBuf>) {
+    let maybe = |a: &str| !a.starts_with(['-', '/', '~']) && a.contains(['.', '/']);
+    if !argv.iter().skip(1).any(|a| maybe(a)) {
+        return;
+    }
+    let Some(cwd) = cwd() else { return };
+    for arg in argv.iter_mut().skip(1).filter(|a| maybe(a)) {
+        let path = cwd.join(&*arg);
+        if path.exists() {
+            *arg = path.to_string_lossy().into_owned();
+        }
+    }
 }
 
 /// Recover an argv that the process flattened into one blob.
@@ -428,25 +527,29 @@ pub fn split_blob_cmdline(argv: Vec<String>) -> Vec<String> {
 /// The session id is recovered from the program's own open files, so several
 /// sessions of the same program in the same directory each come back as
 /// themselves rather than all resuming the newest one.
+///
+/// `None` when its rule says another program has to start it, and there is
+/// nothing to tell that one.
 fn with_resume_args(
     argv: Vec<String>,
     pid: i32,
     cwd: &str,
     process: &dyn ProcessInfoProvider,
     config: &Config,
-) -> Vec<String> {
-    let Some(program) = process.program(pid) else {
-        return argv;
-    };
-    let Some(rule) = config.tui.resume.get(&program) else {
-        return argv;
+) -> Option<Vec<String>> {
+    let Some(rule) = process
+        .program(pid)
+        .and_then(|program| config.tui.resume.get(&program))
+    else {
+        return Some(argv);
     };
 
     // An id read from the program's own open files is exact; a lookup by
     // working directory is the fallback for programs that expose nothing.
     let from_fd = rule.fd_glob.as_ref().and_then(|glob| {
         let open = process.open_files(pid);
-        crate::resume::find_id(glob, open.iter().map(|s| s.as_str()))
+        let id = crate::resume::find_id(glob, open.iter().map(|s| s.as_str()))?;
+        crate::resume::accept_id(&id, IdKind::Text)
     });
     let id = from_fd.or_else(|| {
         if rule.id_command.is_empty() {
@@ -459,7 +562,7 @@ fn with_resume_args(
             .into_iter()
             .map(|a| a.replace("{pid}", &pid.to_string()))
             .collect();
-        crate::resume::run_id_command(&command, ID_COMMAND_TIMEOUT)
+        crate::resume::run_id_command(&command, rule.id_kind, ID_COMMAND_TIMEOUT)
     });
 
     let extra = match id {
@@ -467,15 +570,18 @@ fn with_resume_args(
         None => rule.fallback.clone(),
     };
     if extra.is_empty() {
-        return argv;
+        return rule.program.is_none().then_some(argv);
     }
 
     let mut argv = match &rule.keep_flags {
         Some(keep) => keep_only(argv, keep),
         None => strip_flags(argv, &rule.strip_flags),
     };
+    if let (Some(program), Some(first)) = (&rule.program, argv.first_mut()) {
+        first.clone_from(program);
+    }
     argv.extend(extra);
-    argv
+    Some(argv)
 }
 
 /// The program, then only the flags in `keep` with the value after each.
@@ -486,9 +592,18 @@ fn keep_only(argv: Vec<String>, keep: &[String]) -> Vec<String> {
         if keep.contains(&arg) {
             out.push(arg);
             out.extend(args.next());
+        } else if has_joined_value(&arg, keep) {
+            out.push(arg);
         }
     }
     out
+}
+
+/// Whether `arg` is one of `flags` with its value in the same argument:
+/// `--flag=value`.
+fn has_joined_value(arg: &str, flags: &[String]) -> bool {
+    arg.split_once('=')
+        .is_some_and(|(flag, _)| flag.starts_with('-') && flags.iter().any(|f| f == flag))
 }
 
 /// Drop `flags` from an argv, along with a value following one of them.
@@ -499,6 +614,10 @@ fn strip_flags(argv: Vec<String>, flags: &[String]) -> Vec<String> {
     let mut out = vec![argv[0].clone()];
     let mut i = 1;
     while i < argv.len() {
+        if has_joined_value(&argv[i], flags) {
+            i += 1;
+            continue;
+        }
         if flags.contains(&argv[i]) {
             i += 1;
             if i < argv.len() && !argv[i].starts_with('-') {
@@ -530,10 +649,7 @@ fn apply_overrides(argv: &mut Vec<String>, app: &CommandConfig) {
 /// Read once per provider, not once per class: a provider claiming both
 /// `zen` and `zen-alpha` reads one `profiles.ini`, and reading it twice would
 /// reopen every profile twice.
-fn collect_browser_profiles(
-    clients: &[HyprClient],
-    providers: &ProviderSet,
-) -> Vec<BrowserProfile> {
+fn collect_browser_profiles(clients: &[Window], providers: &ProviderSet) -> Vec<BrowserProfile> {
     let mut open: Vec<&str> = clients
         .iter()
         .filter(|c| c.is_restorable())
@@ -573,13 +689,21 @@ fn home_dir() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn relaunch_argv(
+        client: &Window,
+        process: &dyn ProcessInfoProvider,
+        config: &Config,
+    ) -> Option<Vec<String>> {
+        Launches::new(config).argv(client, process)
+    }
     use crate::config::AppConfig;
-    use crate::hyprctl::mock::MockHyprctl;
+    use crate::hyprland::mock::MockHyprland;
     use crate::process::mock::MockProcessInfo;
     use crate::workspace::WorkspaceRef;
 
-    fn client(class: &str, pid: i32) -> HyprClient {
-        HyprClient {
+    fn client(class: &str, pid: i32) -> Window {
+        Window {
             address: format!("0x{pid}"),
             class: class.to_string(),
             initial_class: class.to_string(),
@@ -596,11 +720,45 @@ mod tests {
             pid,
             mapped: true,
             grouped: vec![],
+            visible: true,
+            tags: vec![],
         }
     }
 
     fn config() -> Config {
         toml::from_str("").unwrap()
+    }
+
+    #[test]
+    fn a_closed_scratchpad_does_not_keep_the_focus() {
+        let output = |special: Option<&str>| Output {
+            special: special.map(|name| WorkspaceRef::new(0, name)),
+            ..serde_json::from_str(r#"{"id":0,"name":"A","width":1,"height":1}"#).unwrap()
+        };
+        let focus = |special: Option<&str>| {
+            let mut windows = vec![client("foot", 1), client("kitty", 2)];
+            windows[0].workspace = WorkspaceRef::new(-98, "special:magic");
+            hidden_have_no_focus(&mut windows, &[output(special)]);
+            [0, 1].map(|n| windows[n].focus_history_id)
+        };
+        assert_eq!(focus(Some("")), [-1, 0], "closed");
+        assert_eq!(focus(Some("special:magic")), [0, 0], "open");
+        assert_eq!(focus(None), [0, 0], "nobody says");
+    }
+
+    #[test]
+    fn a_file_named_from_where_the_program_stood_is_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.pdf"), "").unwrap();
+        std::fs::create_dir(dir.path().join("sync")).unwrap();
+        let argv = ["zathura", "--x=a.pdf", "a.pdf", "b.pdf", "sync", "/a.pdf"];
+        let mut argv = argv.map(String::from);
+        name_files_in_full(&mut argv, || Some(dir.path().to_path_buf()));
+        let full = dir.path().join("a.pdf").display().to_string();
+        assert_eq!(
+            argv,
+            ["zathura", "--x=a.pdf", &full, "b.pdf", "sync", "/a.pdf"]
+        );
     }
 
     #[test]
@@ -715,7 +873,6 @@ mod tests {
         cfg.tui.resume.insert(
             "myagent".to_string(),
             crate::config::ResumeConfig {
-                fd_glob: None,
                 // Only prints an id when {cwd} arrived as the terminal's
                 // directory, so this proves the substitution too.
                 id_command: vec![
@@ -725,8 +882,7 @@ mod tests {
                 ],
                 args: vec!["resume".to_string(), "{id}".to_string()],
                 fallback: vec!["resume".to_string(), "--last".to_string()],
-                strip_flags: vec![],
-                keep_flags: None,
+                ..Default::default()
             },
         );
         cfg.tui.programs.push("myagent".to_string());
@@ -749,12 +905,10 @@ mod tests {
         cfg.tui.resume.insert(
             "myagent".to_string(),
             crate::config::ResumeConfig {
-                fd_glob: None,
                 id_command: vec!["true".to_string()],
                 args: vec!["resume".to_string(), "{id}".to_string()],
                 fallback: vec!["resume".to_string(), "--last".to_string()],
-                strip_flags: vec![],
-                keep_flags: None,
+                ..Default::default()
             },
         );
         cfg.tui.programs.push("myagent".to_string());
@@ -829,7 +983,7 @@ mod tests {
 
         let session = capture_session(
             "latest",
-            &MockHyprctl::new(vec![vec![a, b]]),
+            &MockHyprland::new(vec![vec![a, b]]),
             &proc,
             &config(),
         )
@@ -866,7 +1020,7 @@ mod tests {
         }
         let session = capture_session(
             "latest",
-            &MockHyprctl::new(vec![vec![a, b, c, d]]),
+            &MockHyprland::new(vec![vec![a, b, c, d]]),
             &proc,
             &config(),
         )
@@ -884,8 +1038,13 @@ mod tests {
         a.grouped = vec!["0xa".into()];
         let mut proc = MockProcessInfo::default();
         proc.add(1, "foot", &["foot"], "/home/user");
-        let session =
-            capture_session("latest", &MockHyprctl::new(vec![vec![a]]), &proc, &config()).unwrap();
+        let session = capture_session(
+            "latest",
+            &MockHyprland::new(vec![vec![a]]),
+            &proc,
+            &config(),
+        )
+        .unwrap();
         assert_eq!(session.clients[0].group, None);
     }
 
@@ -959,7 +1118,7 @@ mod tests {
         proc.add(21, "foot", &["foot"], "/");
         proc.add(22, "foot", &["foot"], "/home/user");
 
-        let hypr = MockHyprctl::new(vec![vec![bar, hidden, client("foot", 22)]]);
+        let hypr = MockHyprland::new(vec![vec![bar, hidden, client("foot", 22)]]);
         let session = capture_session("latest", &hypr, &proc, &config()).unwrap();
         assert_eq!(session.clients.len(), 1);
         assert_eq!(session.clients[0].launch.argv[0], "foot");
@@ -969,7 +1128,7 @@ mod tests {
     fn only_the_first_window_of_a_process_is_spawned() {
         let mut proc = MockProcessInfo::default();
         proc.add(90, "chrome", &["/opt/google/chrome/chrome"], "/home/user");
-        let hypr = MockHyprctl::new(vec![vec![
+        let hypr = MockHyprland::new(vec![vec![
             client("google-chrome", 90),
             client("google-chrome", 90),
         ]]);
@@ -996,7 +1155,7 @@ mod tests {
         );
         let mut proc = MockProcessInfo::default();
         proc.add(80, "spotify", &["spotify"], "/");
-        let hypr = MockHyprctl::new(vec![vec![client("Spotify", 80)]]);
+        let hypr = MockHyprland::new(vec![vec![client("Spotify", 80)]]);
         let session = capture_session("latest", &hypr, &proc, &cfg).unwrap();
         assert_eq!(session.clients.len(), 1);
         assert!(!session.clients[0].launch.spawn);
@@ -1008,7 +1167,7 @@ mod tests {
         scratch.workspace = WorkspaceRef::new(-99, "special:magic");
         let mut proc = MockProcessInfo::default();
         proc.add(30, "foot", &["foot"], "/home/user");
-        let hypr = MockHyprctl::new(vec![vec![scratch]]);
+        let hypr = MockHyprland::new(vec![vec![scratch]]);
         let session = capture_session("latest", &hypr, &proc, &config()).unwrap();
         assert_eq!(
             session.clients[0].workspace.selector(),
@@ -1258,16 +1417,13 @@ mod tests {
                     c.tui.resume.insert(
                         "myagent".to_string(),
                         crate::config::ResumeConfig {
-                            fd_glob: None,
                             id_command: vec![
                                 "sh".to_string(),
                                 "-c".to_string(),
                                 "[ '{cwd}' = /tmp/x ] && printf %s abc-123".to_string(),
                             ],
                             args: vec!["--session".to_string(), "{id}".to_string()],
-                            fallback: vec![],
-                            strip_flags: vec![],
-                            keep_flags: None,
+                            ..Default::default()
                         },
                     );
                 },
@@ -1476,7 +1632,7 @@ mod tests {
         proc.add(10, "foot", &["foot"], "/w");
         proc.add(20, "obsidian", &["obsidian"], "/");
         proc.add(30, "spotify", &["spotify"], "/");
-        let hypr = MockHyprctl::new(vec![vec![
+        let hypr = MockHyprland::new(vec![vec![
             client("foot", 10),
             client("obsidian", 20),
             client("Spotify", 30),
@@ -1547,7 +1703,7 @@ exec_flag = "-e"
         );
         let mut proc = MockProcessInfo::default();
         proc.add(80, "mailapp", &["/usr/bin/mailapp", "--tray"], "/");
-        let hypr = MockHyprctl::new(vec![vec![client("mailapp", 80)]]);
+        let hypr = MockHyprland::new(vec![vec![client("mailapp", 80)]]);
         let session = capture_session("latest", &hypr, &proc, &cfg).unwrap();
         let launch = &session.clients[0].launch;
         assert_eq!(launch.argv, vec!["mailapp", "--folder", "Inbox"]);
@@ -1568,7 +1724,7 @@ exec_flag = "-e"
         );
         let mut proc = MockProcessInfo::default();
         proc.add(80, "mailapp", &["/usr/bin/mailapp", "--tray"], "/");
-        let hypr = MockHyprctl::new(vec![vec![client("mailapp", 80)]]);
+        let hypr = MockHyprland::new(vec![vec![client("mailapp", 80)]]);
         let session = capture_session("latest", &hypr, &proc, &cfg).unwrap();
         let launch = &session.clients[0].launch;
         assert_eq!(launch.argv, vec!["/usr/bin/mailapp", "--tray"]);
@@ -1582,7 +1738,6 @@ exec_flag = "-e"
         cfg.tui.resume.insert(
             "tmux: client".to_string(),
             crate::config::ResumeConfig {
-                fd_glob: None,
                 // Stands in for asking the server: the session for this pid.
                 id_command: vec![
                     "sh".into(),
@@ -1598,8 +1753,8 @@ exec_flag = "-e"
                     "{id}".into(),
                 ],
                 fallback: vec!["new-session".into()],
-                strip_flags: vec![],
                 keep_flags: Some(vec!["-S".into(), "-L".into(), "-f".into()]),
+                ..Default::default()
             },
         );
         let mut proc = MockProcessInfo::default();
@@ -1676,11 +1831,418 @@ strip_args = ["-Dtmp.session"]
         assert_eq!(argv, vec!["/opt/idea/bin/idea", "/w/proj"]);
     }
 
+    /// What an adapter makes of a program, looking at real files: a stand-in
+    /// for its `/proc/12` and one for the home directory. `~` stands for the
+    /// folder both are in, `~cwd` for the program's own.
+    fn adapted(adapter: &str, comm: &str, argv: &[&str], files: &[(&str, &str)]) -> Vec<String> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let cwd = format!("{root}/w.d 100%:it's a+b");
+        std::fs::create_dir(&cwd).unwrap();
+        let fill = |text: &str| {
+            let hex = |c: char| match c {
+                'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' => c.to_string(),
+                _ => format!("%{:02X}", c as u32),
+            };
+            text.replace("~cwd%hex", &cwd.chars().map(hex).collect::<String>())
+                .replace("~cwd%", &cwd.replace(['/', ':'], "%"))
+                .replace("~cwd-", &cwd[1..].replace(['/', ':'], "-"))
+                .replace("~cwd'", &cwd.replace('\'', "''"))
+                .replace("~cwd", &cwd)
+                .replace('~', root)
+        };
+        let run = |script: &str, args: &[&str]| {
+            let done = std::process::Command::new("sh")
+                .args(["-c", script, "sh"])
+                .args(args)
+                .status();
+            assert!(done.unwrap().success(), "{script} {args:?}");
+        };
+        let cmdline = argv.iter().map(|a| format!("{a}\0")).collect::<String>();
+        for (path, content) in [("~/proc/12/cmdline", cmdline.as_str())]
+            .iter()
+            .chain(files)
+        {
+            let (path, content) = (fill(path), fill(content));
+            let path = std::path::Path::new(&path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let shown = path.to_str().unwrap();
+            if shown.contains("/fd/") {
+                std::os::unix::fs::symlink(content, path).unwrap();
+            } else if shown.ends_with(".0") {
+                std::os::unix::net::UnixListener::bind(path).unwrap();
+            } else if shown.ends_with(".db") {
+                run("sqlite3 \"$1\" \"$2\"", &[shown, &content]);
+            } else if shown.contains("/bin/") {
+                // Not written here: another test's child could still have it
+                // open, and then it cannot be started.
+                let write = "printf '#!/bin/sh\n%s\n' \"$2\" > \"$1\" && chmod +x \"$1\"";
+                run(write, &[shown, &content]);
+            } else {
+                std::fs::write(path, content).unwrap();
+            }
+        }
+
+        let user = format!("[adapters]\nenable = [\"{adapter}\"]\n");
+        let mut cfg: Config = toml::from_str(&user).unwrap();
+        let found = crate::adapters::find(&dir.path().join("none"));
+        found.apply(&mut cfg, &toml::from_str(&user).unwrap());
+        for rule in cfg.tui.resume.values_mut() {
+            if rule.id_command.is_empty() {
+                continue;
+            }
+            let path = std::env::var("PATH").unwrap();
+            let there = |a: &String| {
+                a.replace("/proc/", &format!("{root}/proc/"))
+                    .replace("{home}", &format!("{root}/home"))
+            };
+            rule.id_command = ["env".to_string(), format!("PATH={root}/bin:{path}")]
+                .into_iter()
+                .chain(
+                    ["HOME=home", "XDG_RUNTIME_DIR=run"]
+                        .map(|v| v.replace('=', &format!("={root}/"))),
+                )
+                .chain(["DATA", "STATE", "CACHE"].map(|v| format!("XDG_{v}_HOME={root}/{v}")))
+                .chain(rule.id_command.iter().map(there))
+                .collect();
+        }
+        let mut proc = MockProcessInfo::default();
+        proc.add(10, "foot", &["foot"], &cwd);
+        proc.add(12, comm, argv, &cwd).link(10, 12);
+        let all = relaunch_argv(&client("foot", 10), &proc, &cfg).unwrap();
+        assert_eq!(all[..3], ["foot", "-D", &cwd]);
+        all[3..].iter().map(|a| a.replace(root, "~")).collect()
+    }
+
+    #[test]
+    fn every_adapter_that_comes_with_hyprwake_gives_the_command_it_is_for() {
+        if which::which("sqlite3").is_err() {
+            eprintln!("skipped: sqlite3 not installed");
+            return;
+        }
+        type Case<'a> = (
+            &'a str,
+            &'a str,
+            &'a [&'a str],
+            &'a [(&'a str, &'a str)],
+            &'a [&'a str],
+        );
+        let ss = "cat <<'E'
+u_str ESTAB 0      0      /run/zellij/contract_version_1/my work 61 * 62 users:((\"zellij\",pid=9,fd=5))
+u_str ESTAB 0      0                                           * 62 * 61 users:((\"zellij\",pid=12,fd=4))
+E";
+        let cases: &[Case] = &[
+            (
+                "abduco",
+                "abduco",
+                &["abduco", "-c", "my s", "sh", "-l"],
+                &[],
+                &["hyprwake", "confirm", "--", "abduco", "-A", "my s", "sh", "-l"],
+            ),
+            (
+                "aider",
+                "aider",
+                &["/usr/bin/python", "/usr/bin/aider", "--message", "do it", "--model=x"],
+                &[],
+                &["aider", "--model=x", "--restore-chat-history"],
+            ),
+            (
+                "copilot",
+                "node-MainThread",
+                &["node", "/x/bin/copilot", "--model=x", "-i", "do it"],
+                &[
+                    ("~/proc/12/task/12/children", "13 "),
+                    ("~/proc/13/fd/4", "~/home/.copilot/session-state/c-1/inuse.13.hold"),
+                    ("~/home/.copilot/session-state/c-1/events.jsonl", ""),
+                ],
+                &["copilot", "--model=x", "--resume=c-1"],
+            ),
+            (
+                "copilot",
+                "MainThread",
+                &["/x/1.0.112/copilot"],
+                &[
+                    ("~/proc/12/fd/4", "~/home/.copilot/session-state/c-1/inuse.12.hold"),
+                    ("~/home/.copilot/session-state/c-1/events.jsonl", ""),
+                ],
+                &["copilot", "--resume=c-1"],
+            ),
+            (
+                "crush",
+                "crush",
+                &["crush", "-D", "d"],
+                &[
+                    ("~/proc/12/fd/3", "/dev/pts/1"),
+                    ("~/proc/12/fd/7", "~cwd/.crush/crush.db"),
+                    (
+                        "~cwd/.crush/crush.db",
+                        "CREATE TABLE sessions (id, parent_session_id, updated_at);
+                         INSERT INTO sessions VALUES ('old', NULL, 1), ('c-1', NULL, 2),
+                             ('sub', 'c-1', 3);",
+                    ),
+                ],
+                &["crush", "-D", "d", "--session", "c-1"],
+            ),
+            (
+                "dtach",
+                "dtach",
+                &["dtach", "-c", "/my s", "vim", "a b"],
+                &[],
+                &["hyprwake", "confirm", "--", "dtach", "-A", "/my s", "vim", "a b"],
+            ),
+            (
+                "emacsclient",
+                "emacsclient",
+                &["emacsclient", "-t", "a b"],
+                &[],
+                &["emacsclient", "--alternate-editor=", "-t", "a b"],
+            ),
+            ("file-managers", "yazi", &["yazi", "/x"], &[], &["yazi", "."]),
+            (
+                "file-managers",
+                "lf",
+                &["lf", "-config", "c", "/x"],
+                &[],
+                &["lf", "-config", "c", "."],
+            ),
+            (
+                "file-managers",
+                "ranger",
+                &["/usr/bin/python", "/usr/bin/ranger", "--confdir=/c", "/x"],
+                &[],
+                &["ranger", "--confdir=/c", "."],
+            ),
+            (
+                "gemini",
+                "node-MainThread",
+                &["node", "/x/bin/gemini", "-m", "flash", "-i", "do it"],
+                &[
+                    ("~/home/.gemini/tmp/else/.project_root", "~cwd/else"),
+                    ("~/home/.gemini/tmp/w/.project_root", "~cwd"),
+                    (
+                        "~/home/.gemini/tmp/w/chats/session-1.jsonl",
+                        "{\"sessionId\":\"g-1\",\"kind\":\"main\"}\n{\"type\":\"gemini\"}\n",
+                    ),
+                    (
+                        "~/home/.gemini/tmp/w/chats/session-2.jsonl",
+                        "{\"sessionId\":\"g-2\",\"kind\":\"subagent\"}\n{\"type\":\"gemini\"}\n",
+                    ),
+                    (
+                        "~/home/.gemini/tmp/w/chats/session-3.jsonl",
+                        "{\"sessionId\":\"g-3\",\"kind\":\"main\"}\n{\"type\":\"user\"}\n",
+                    ),
+                ],
+                &["gemini", "-m", "flash", "--resume", "g-1"],
+            ),
+            (
+                "goose",
+                "goose",
+                &["goose", "run", "-t", "do it"],
+                &[(
+                    "~/home/.local/share/goose/sessions/sessions.db",
+                    "CREATE TABLE sessions (id, working_dir, session_type, archived_at, updated_at);
+                     INSERT INTO sessions VALUES ('20261230_1', '~cwd'', 'user', NULL, 1),
+                         ('20261230_2', '/else', 'user', NULL, 2),
+                         ('20261230_3', '~cwd'', 'sub_agent', NULL, 3);",
+                )],
+                &[
+                    "goose",
+                    "session",
+                    "--resume",
+                    "--history",
+                    "--session-id",
+                    "20261230_1",
+                ],
+            ),
+            (
+                "grok",
+                "grok",
+                &["grok", "-m", "x", "do it"],
+                &[(
+                    "~/home/.grok/active_sessions.json",
+                    "[\n  {\n    \"session_id\": \"g-0\",\n    \"pid\": 121\n  },\n  \
+                     {\n    \"session_id\": \"g-1\",\n    \"pid\": 12,\n    \"cwd\": \"/w\"\n  }\n]",
+                )],
+                &["grok", "-m", "x", "--resume", "g-1"],
+            ),
+            (
+                "grok",
+                "grok",
+                &["grok"],
+                &[("~/proc/12/fd/9", "~/home/.grok/sessions/%2Fw/g-1/events.jsonl")],
+                &["grok", "--resume", "g-1"],
+            ),
+            (
+                "kakoune",
+                "kak",
+                &["kak", "-s", "work", "a.txt"],
+                &[],
+                &["kak", "a.txt", "-C", "work"],
+            ),
+            (
+                "kimi",
+                "kimi-code",
+                &["kimi-code", "", ""],
+                &[("~/home/.kimi-code/sessions/wd/session_1/presence/12-ab.json", "")],
+                &["kimi", "--session", "session_1"],
+            ),
+            ("micro", "micro", &["micro", "a.txt"], &[], &["micro", "a.txt"]),
+            (
+                "mosh",
+                "mosh-client",
+                &["mosh-client", "-# -p 60001 me@host |", "192.0.2.1", "60001"],
+                &[],
+                &["hyprwake", "confirm", "--", "mosh", "-p", "60001", "me@host"],
+            ),
+            (
+                "nvim-auto-session",
+                "nvim",
+                &["nvim", "a.txt"],
+                &[("~/DATA/nvim/sessions/~cwd%hex.vim", "")],
+                &["nvim", "."],
+            ),
+            (
+                "nvim-persistence",
+                "nvim",
+                &["nvim", "a.txt"],
+                &[("~/STATE/nvim/sessions/~cwd%.vim", "")],
+                &["nvim", "-c", "lua require('persistence').load()"],
+            ),
+            (
+                "nvim-session",
+                "nvim",
+                &["nvim", "-S", "old.vim"],
+                &[("~cwd/Session.vim", "")],
+                &["nvim", "-S", "Session.vim"],
+            ),
+            (
+                "nvim-this-session",
+                "nvim",
+                &["nvim", "-u", "rc", "a.txt"],
+                &[
+                    ("~/proc/12/task/12/children", ""),
+                    ("~/run/nvim.12.0", ""),
+                    ("~/bin/nvim", "[ \"$3\" = '~/run/nvim.12.0' ] && printf '%s' '/s/a\\ b.vim'"),
+                ],
+                &["nvim", "-u", "rc", "-S", "/s/a\\ b.vim"],
+            ),
+            (
+                "oh-my-pi",
+                "omp",
+                &["omp", "--model=x", "do it"],
+                &[
+                    ("~/proc/12/fd/0", "/dev/pts/7"),
+                    (
+                        "~/home/.omp/agent/terminal-sessions/pts-7",
+                        "~cwd\n~/home/.omp/agent/sessions/-w/2026-12-30T19_o-1.jsonl\nfresh\n",
+                    ),
+                    ("~/home/.omp/agent/sessions/-w/2026-12-30T19_o-1.jsonl", ""),
+                ],
+                &["omp", "--model=x", "--resume=o-1"],
+            ),
+            (
+                "pi",
+                "pi",
+                &["pi", "--model", "x", "do it"],
+                &[("~/home/.pi/agent/sessions/--~cwd---/2026-12-30T19_p-1.jsonl", "")],
+                &["pi", "--model", "x", "--session", "p-1"],
+            ),
+            (
+                "qwen",
+                "node-MainThread",
+                &["node", "/x/bin/qwen", "-i", "do it"],
+                &[
+                    ("~/proc/12/task/12/children", ""),
+                    ("~/home/.qwen/sessions/12.json", "{\n  \"pid\": 12,\n  \"sessionId\": \"q-1\"\n}"),
+                    ("~/home/.qwen/projects/w/chats/q-1.jsonl", ""),
+                ],
+                &["qwen", "--resume", "q-1"],
+            ),
+            (
+                "screen",
+                "screen",
+                &["screen", "-S", "work", "vim"],
+                &[],
+                &["screen", "-x", "-R", "work"],
+            ),
+            (
+                "shpool",
+                "shpool",
+                &["shpool", "attach", "work"],
+                &[],
+                &["shpool", "attach", "work"],
+            ),
+            (
+                "ssh",
+                "ssh",
+                &["ssh", "host"],
+                &[],
+                &["hyprwake", "confirm", "--", "ssh", "host"],
+            ),
+            (
+                "tmux",
+                "tmux: client",
+                &["tmux", "attach", "-t", "old"],
+                &[("~/bin/tmux", "printf '11 else\n12 work\n'")],
+                &["tmux", "new-session", "-A", "-s", "work"],
+            ),
+            (
+                "vim-session",
+                "vim",
+                &["vim", "a.txt"],
+                &[("~cwd/Session.vim", "")],
+                &["vim", "a.txt", "-S", "Session.vim"],
+            ),
+            (
+                "zellij",
+                "zellij",
+                &["zellij", "-c", "conf", "-s", "old"],
+                &[("~/bin/ss", ss)],
+                &["zellij", "-c", "conf", "attach", "--create", "my work"],
+            ),
+        ];
+        for (adapter, comm, argv, files, want) in cases {
+            assert_eq!(adapted(adapter, comm, argv, files), *want, "{adapter}");
+            // Nothing to go by is no reason to come back with nonsense.
+            let without = adapted(adapter, comm, argv, &[]);
+            assert!(!without.concat().contains("{id}"), "{adapter}: {without:?}");
+        }
+        let none = std::path::Path::new("/none");
+        for a in crate::adapters::find(none).list(&Config::default()) {
+            assert!(
+                cases.iter().any(|c| c.0 == a.name),
+                "{} is not here",
+                a.name
+            );
+        }
+    }
+
+    #[test]
+    fn a_program_only_another_can_start_comes_back_as_a_shell_without_an_id() {
+        let argv = &["mosh-client", "-# host tmux a |", "192.0.2.1", "60001"];
+        assert!(adapted("mosh", "mosh-client", argv, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_flag_joined_to_its_value_is_kept_and_dropped_like_any_other() {
+        let argv = || ["x", "--model=a", "--resume=b", "--modeling=c", "d"].map(String::from);
+        let flags = |f: &str| vec![f.to_string()];
+        assert_eq!(
+            keep_only(argv().into(), &flags("--model")),
+            ["x", "--model=a"]
+        );
+        assert_eq!(
+            strip_flags(argv().into(), &flags("--resume")),
+            ["x", "--model=a", "--modeling=c", "d"],
+            "and what follows is not its value"
+        );
+    }
+
     #[test]
     fn monitor_ids_resolve_to_names() {
         let mut proc = MockProcessInfo::default();
         proc.add(40, "foot", &["foot"], "/home/user");
-        let hypr = MockHyprctl::new(vec![vec![client("foot", 40)]]);
+        let hypr = MockHyprland::new(vec![vec![client("foot", 40)]]);
         let session = capture_session("latest", &hypr, &proc, &config()).unwrap();
         assert_eq!(session.clients[0].monitor, "eDP-1");
     }

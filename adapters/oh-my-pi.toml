@@ -1,0 +1,21 @@
+# oh-my-pi notes which session each terminal is on, by the name of its tty, so
+# each comes back on its own. `--resume` rather than `--restore`, which would
+# go on with a turn that was cut off. Only the model and the profile are kept
+# of the command line, so no prompt is sent again.
+# Tested with omp 19.9.0, against a stand-in for the AI service.
+[adapter]
+name = "oh-my-pi"
+version = 1
+description = "Reopen oh-my-pi on the session it was in"
+
+[tui]
+programs = ["omp"]
+
+[tui.resume.omp]
+id_command = ["sh", "-c", '''
+tty=$(readlink "/proc/$1/fd/0" | sed 's|^/dev/||; s|/|-|g')
+file=$(sed -n 2p "$2/.omp/agent/terminal-sessions/$tty")
+[ -f "$file" ] && echo "$file" | sed 's/.*_\(.*\)\.jsonl$/\1/' ''', "sh", "{pid}", "{home}"]
+args = ["--resume={id}"]
+fallback = ["--continue"]
+keep_flags = ["--model", "--profile"]

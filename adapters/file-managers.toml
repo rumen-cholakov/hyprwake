@@ -1,0 +1,28 @@
+# yazi, lf and ranger change their own working directory as you browse, so
+# where they stand is the folder on screen. Their command line still names the
+# one they were first opened on, and may have a chooser's temporary files in
+# it. This starts them where they stood and with nothing else. Other tabs and
+# the selection are not brought back.
+# Tested with yazi 26.9.1, lf 42 and ranger 1.9.4.
+[adapter]
+name = "file-managers"
+version = 1
+description = "Reopen yazi, lf and ranger on the folder they were showing"
+
+[tui]
+programs = ["yazi", "lf", "ranger"]
+
+[tui.resume.yazi]
+keep_flags = []
+args = ["."]
+fallback = ["."]
+
+[tui.resume.lf]
+keep_flags = ["-config"]
+args = ["."]
+fallback = ["."]
+
+[tui.resume.ranger]
+keep_flags = ["--confdir", "--datadir"]
+args = ["."]
+fallback = ["."]

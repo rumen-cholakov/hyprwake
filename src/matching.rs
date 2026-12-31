@@ -21,8 +21,11 @@
 //!    shares nothing and so changes nothing.
 //! 4. **saved order**, which is what remains when nothing above separates
 //!    candidates. Such a pairing is reported as a guess.
+//!
+//! For windows that a program reopens by itself, as browsers do, 2 and 3
+//! change places.
 
-use crate::hyprctl::HyprClient;
+use crate::compositor::Window;
 use crate::session::SessionClient;
 use std::cmp::Ordering;
 use std::fmt;
@@ -56,14 +59,28 @@ pub enum TitleMatch {
 }
 
 /// The best saved entry in `pending` for `window`, as an index into it.
-pub fn best(pending: &[&SessionClient], window: &HyprClient) -> Option<(usize, Basis)> {
+pub fn best(pending: &[&SessionClient], window: &Window) -> Option<(usize, Basis)> {
+    choose(pending, window, |rank| *rank)
+}
+
+/// The same for a window that its program reopened by itself. Those all open
+/// on the workspace in view, so being there says less than the title does.
+pub fn best_reopened(pending: &[&SessionClient], window: &Window) -> Option<(usize, Basis)> {
+    choose(pending, window, |r| (r.by, r.title, r.same_workspace))
+}
+
+fn choose<K: Ord>(
+    pending: &[&SessionClient],
+    window: &Window,
+    key: impl Fn(&Rank) -> K,
+) -> Option<(usize, Basis)> {
     let mut found: Option<(usize, Rank)> = None;
     let mut tied = 0;
     for (i, saved) in pending.iter().enumerate() {
         let Some(rank) = rank(saved, window) else {
             continue;
         };
-        match found.as_ref().map(|(_, best)| rank.cmp(best)) {
+        match found.as_ref().map(|(_, best)| key(&rank).cmp(&key(best))) {
             None | Some(Ordering::Greater) => {
                 found = Some((i, rank));
                 tied = 0;
@@ -94,7 +111,7 @@ pub fn best(pending: &[&SessionClient], window: &HyprClient) -> Option<(usize, B
 /// first. Otherwise a stray window could take the entry saved on workspace 1
 /// before the window actually sitting on workspace 1 was looked at. Ties go
 /// to the earlier window, then the earlier entry.
-pub fn pair_all(saved: &[&SessionClient], live: &[&HyprClient]) -> Vec<Option<(usize, Basis)>> {
+pub fn pair_all(saved: &[&SessionClient], live: &[&Window]) -> Vec<Option<(usize, Basis)>> {
     let mut candidates: Vec<(Rank, usize, usize)> = Vec::new();
     for (w, window) in live.iter().enumerate() {
         for (s, entry) in saved.iter().enumerate() {
@@ -137,7 +154,7 @@ struct Rank {
     title: TitleMatch,
 }
 
-fn rank(saved: &SessionClient, window: &HyprClient) -> Option<Rank> {
+fn rank(saved: &SessionClient, window: &Window) -> Option<Rank> {
     let by = if saved.class == window.class {
         MatchedBy::Class
     } else if !window.initial_class.is_empty()
@@ -225,6 +242,7 @@ mod tests {
 
     fn saved(class: &str, ws: i32, title: &str) -> SessionClient {
         SessionClient {
+            address: String::new(),
             class: class.to_string(),
             initial_class: class.to_string(),
             title: title.to_string(),
@@ -238,6 +256,7 @@ mod tests {
             focus_history_id: -1,
             group: None,
             group_position: None,
+            group_shown: false,
             identity: Default::default(),
             launch: LaunchInfo {
                 argv: vec![class.to_string()],
@@ -248,8 +267,8 @@ mod tests {
         }
     }
 
-    fn live(class: &str, initial: &str, ws: i32, title: &str) -> HyprClient {
-        HyprClient {
+    fn live(class: &str, initial: &str, ws: i32, title: &str) -> Window {
+        Window {
             address: format!("0x{class}{ws}"),
             class: class.to_string(),
             initial_class: initial.to_string(),
@@ -266,10 +285,12 @@ mod tests {
             pid: 1,
             mapped: true,
             grouped: vec![],
+            visible: true,
+            tags: vec![],
         }
     }
 
-    fn pick(pending: &[SessionClient], window: &HyprClient) -> Option<(usize, Basis)> {
+    fn pick(pending: &[SessionClient], window: &Window) -> Option<(usize, Basis)> {
         let refs: Vec<&SessionClient> = pending.iter().collect();
         best(&refs, window)
     }
@@ -284,7 +305,7 @@ mod tests {
                 &format!("main.rs - {folder} - Visual Studio Code"),
             )
         };
-        let cases: Vec<(&str, Vec<SessionClient>, HyprClient, Option<usize>)> = vec![
+        let cases: Vec<(&str, Vec<SessionClient>, Window, Option<usize>)> = vec![
             (
                 "three identical terminals: the one already on this workspace",
                 vec![
@@ -380,6 +401,19 @@ mod tests {
     }
 
     #[test]
+    fn a_reopened_window_goes_by_its_title_before_its_workspace() {
+        let pending = [saved("web", 1, "News - Web"), saved("web", 4, "Mail - Web")];
+        let refs: Vec<&SessionClient> = pending.iter().collect();
+        let at = |title| best_reopened(&refs, &live("web", "web", 1, title)).unwrap();
+        assert_eq!(at("Mail - Web").0, 1);
+        assert_eq!(at("Other - Web").0, 0, "nothing else to go by");
+        assert_eq!(
+            best(&refs, &live("web", "web", 1, "Mail - Web")).unwrap().0,
+            0
+        );
+    }
+
+    #[test]
     fn a_choice_by_saved_order_alone_is_reported_as_a_guess() {
         let pending = vec![
             saved("foot", 1, ""),
@@ -416,7 +450,7 @@ mod tests {
         let entries = [saved("foot", 1, ""), saved("foot", 2, "")];
         let saved_refs: Vec<&SessionClient> = entries.iter().collect();
         let windows = [live("foot", "foot", 9, ""), live("foot", "foot", 1, "")];
-        let live_refs: Vec<&HyprClient> = windows.iter().collect();
+        let live_refs: Vec<&Window> = windows.iter().collect();
         let pairs: Vec<Option<usize>> = pair_all(&saved_refs, &live_refs)
             .into_iter()
             .map(|p| p.map(|(i, _)| i))
@@ -438,7 +472,7 @@ mod tests {
             live("foot", "foot", 2, ""),
             live("mpv", "mpv", 1, ""),
         ];
-        let live_refs: Vec<&HyprClient> = windows.iter().collect();
+        let live_refs: Vec<&Window> = windows.iter().collect();
         let pairs: Vec<Option<usize>> = pair_all(&saved_refs, &live_refs)
             .into_iter()
             .map(|p| p.map(|(i, _)| i))

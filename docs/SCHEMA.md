@@ -25,6 +25,11 @@ before sharing one.
 | 1 | 0.1.0 – 0.1.3 | The original format. No `schema_version` field. |
 | 2 | 0.2.0 | `schema_version`, `created_by`, per-workspace records with the inferred split tree, monitor identity, window identity, provider attribution. Every addition defaults when absent, so v1 → v2 only stamps the version. |
 
+[session.schema.json](session.schema.json) is the same thing as a JSON Schema,
+for tools that read or write sessions. A test holds it against what is
+written. Nothing in it belongs to one compositor: a session saved in one can be
+restored in another, as far as that one can do the same things.
+
 The external provider contract (`docs/PROVIDERS.md`) is versioned separately,
 by its own `contract` number.
 
@@ -38,11 +43,16 @@ by its own `contract` number.
 | `created_by` | string | v2 | The hyprwake version that wrote it; empty after migrating a v1 snapshot. |
 | `name` | string | v1 | The session's name; also the file name. |
 | `created_at` | RFC 3339 timestamp | v1 | When it was saved, UTC. |
-| `hyprland_version` | string | v1 | The compositor that was running. |
+| `compositor` | `{"name": "niri", "version": "26.04"}` | v2, after 0.2.0 | The compositor that was running. Absent up to 0.2.0, which only knew Hyprland. |
+| `hyprland_version` | string | v1 | The version of that compositor, whichever it was; 0.2.0 and older need it by this name. |
+| `instance` | string | v2, after 0.2.0 | Which run of the compositor: tells this login's session from the last one's. Absent when unknown. |
+| `scope` | [string] | v2, after 0.2.0 | The workspaces a context is limited to. Absent for a whole desktop. |
+| `project` | string | v2, after 0.2.0 | The directory a template was made from; `{project}` in its paths stands for whichever one it is opened for. |
 | `monitors` | [Monitor] | v1 | Every attached monitor. |
 | `workspaces` | [Workspace] | v2 | One per workspace that held a window. |
 | `clients` | [Client] | v1 | Every saved window, in the order the compositor listed them. Indices into this list are how other fields refer to a window. |
 | `browser_profiles` | [BrowserProfile] | v1 | Browser profiles to reopen, one window each. |
+| `background` | [{`program`, `argv`}] | v2, 0.3 | Programs that ran without a window, of those named in `[launch] background`. Absent when there were none. |
 
 ### Monitor
 
@@ -64,23 +74,32 @@ by its own `contract` number.
 | `workspace` | WorkspaceRef | v2 | Which workspace. |
 | `monitor` | string | v2 | The connector it was on. |
 | `layout` | LayoutNode \| null | v2 | The split tree its tiled windows were in, read back from their geometry. `null` when none could be read, or `[restore] layout = "off"`. |
-| `layout_kind` | string \| null | v2 | `dwindle`, or `master-left`, `master-right`, `master-top`, `master-bottom`. `null` for a layout that is not inferred (scrolling, centred master). |
+| `columns` | [LayoutColumn] | v2, after 0.2.0 | On a scrolling workspace, its columns, left to right, instead of a tree. Absent otherwise. |
+| `layout_kind` | string \| null | v2 | `dwindle`, or `master-left`, `master-right`, `master-top`, `master-bottom`, or, after 0.2.0, `scrolling` (Hyprland, niri) or `tree` (sway). `null` for a layout that is not read (centred master, a plugin's). |
 | `layout_confidence` | number \| null | v2 | 0.0–1.0: how cleanly the windows tiled the workspace. `0.0` when no tree was read. `best-effort` restores rebuild trees at or above `layout_min_confidence`. |
 
 ### LayoutNode
 
 Tagged by `node`:
 
-- `{"node": "leaf", "client": 3}` — the window at `clients[3]`.
+- `{"node": "leaf", "client": 3}` — the window at `clients[3]`, or the group
+  it is the first tab of: a group is one tile.
 - `{"node": "split", "axis": "horizontal" | "vertical", "ratio": 0.6, "a": …, "b": …}`
   — `horizontal` puts `a` left of `b`, `vertical` puts `a` above `b`; `ratio`
   is the share of the box `a` takes. For master layouts the tree is
   geometric too: the masters are the side `layout_kind` names.
 
+### LayoutColumn
+
+`{"width": 0.5, "clients": [3, 4]}` — its width as a share of the screen's,
+and its windows top to bottom, named as a tree's leaves are. niri also says how
+the windows share the column: `"heights": [0.3, 0.7]`, absent otherwise.
+
 ### Client
 
 | Field | Type | Since | Meaning |
 |---|---|---|---|
+| `address` | string | v2, after 0.2.0 | The compositor's handle for the window. Means something only while the same `instance` runs. |
 | `class` | string | v1 | Window class. |
 | `initial_class` | string | v1 | The class it announced when it first mapped; found again after an application renames itself. |
 | `title` | string | v1 | Window title. Orders otherwise equal candidates when matching; never decides whether a window matches. |
@@ -92,6 +111,7 @@ Tagged by `node`:
 | `focus_history_id` | integer | v1 | 0 is the window that had focus. |
 | `group` | integer \| null | v1 | Windows sharing a value were one group. Rebuilt as a group with `[restore] groups = "regroup"`, separate windows otherwise. |
 | `group_position` | integer \| null | v2 | Its tab in that group, 0 first, as the group bar ordered them. |
+| `group_shown` | boolean | v2, after 0.2.0 | Whether it was the tab in front. Absent when not. |
 | `identity` | Identity | v2 | Diagnostics; see below. |
 | `launch` | Launch | v1 | How to bring it back. |
 

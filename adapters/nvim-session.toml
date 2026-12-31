@@ -1,0 +1,12 @@
+# For nvim started in a directory where `:mksession` left a Session.vim: opens
+# that instead of whatever the command line named.
+# Tested with nvim 0.12.6.
+[adapter]
+name = "nvim-session"
+version = 1
+description = "Reopen nvim on the Session.vim in its directory, where there is one"
+
+[tui.resume.nvim]
+id_command = ["sh", "-c", "[ -f \"$1/Session.vim\" ] && echo Session.vim", "sh", "{cwd}"]
+args = ["-S", "{id}"]
+strip_flags = ["-S"]
